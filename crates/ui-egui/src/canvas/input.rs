@@ -134,7 +134,9 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
             refused = true;
             continue;
         }
-        let pt = hover_pos.map(|h| app.to_page(h)).unwrap_or_default();
+        // macOS reports no pointer while a file is dragged in from another app, so a quick drop
+        // comes with no position: the file then lands in the middle of the view, not at 0, 0.
+        let pt = app.to_page(hover_pos.unwrap_or_else(|| app.canvas.rect.center()));
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.png".into());
         let (command, mut params) = match well.take() {
             Some(params) => ("image.replace", params),
@@ -189,6 +191,46 @@ fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modif
     }
 }
 
+/// A press on the canvas takes the keyboard from a panel field before the panels draw, so the
+/// field commits to the layers it was edited for. Drawn after the panels, the press would first
+/// select another layer, and the field would commit to that one (or into the move the press
+/// starts, which an unmoved release puts back).
+pub(crate) fn release_fields_for_press(ctx: &egui::Context) {
+    let Some(canvas) = crate::a11y::canvas_id(ctx).and_then(|id| ctx.read_response(id)) else { return };
+    let press = ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    let on_canvas = press.is_some_and(|p| canvas.rect.contains(p) && ctx.layer_id_at(p) == Some(canvas.layer_id));
+    if on_canvas && crate::a11y::field_focused(ctx) {
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+    }
+}
+
+/// Whether Space was down when the primary button went up this frame (None: it didn't), from the
+/// order of the frame's events: the last Space event before the release says, or else the state
+/// the frame began with.
+fn space_at_release(i: &egui::InputState) -> Option<bool> {
+    let release =
+        i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))?;
+    // Space's event: (down after it, down before it; a key repeat was down already).
+    let space = |e: &egui::Event| match e {
+        egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),
+        _ => None,
+    };
+    Some(match i.events[..release].iter().rev().find_map(space) {
+        Some((down, _)) => down,
+        // None before the release: as it was before the first one after it, or as it is now.
+        None => i.events[release..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
+    })
+}
+
 /// The pointer and keys on the canvas. False when something on it with a cursor of its own has
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
@@ -210,7 +252,14 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let scroll = wheel + pan;
     let editing_text = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
-    app.canvas.space_pan = space && !editing_text && !typing_elsewhere;
+    // A drop takes Space as it was when the button went up, even where Space went down or up later
+    // in the same frame.
+    let space_keep = ctx.input(space_at_release).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space = space && !editing_text && !typing_elsewhere;
+    // Space pressed while layers are being moved keeps them in their parent instead of panning.
+    let moving = app.canvas.dragging && app.session.tool.moves_layers();
+    app.canvas.space_pan = space && !moving;
+    app.canvas.space_keep = space_keep && moving;
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
         return false;
     }
@@ -263,7 +312,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             ds.revision += 1;
         }
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) {
+    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;
     }
     // Middle-button (or side-button) / space panning.
@@ -295,6 +344,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     };
     if resp.secondary_clicked() {
         open_context_menu(app, pos, mods.command);
+        return true;
+    }
+    if crop_mode_multi_click(app, resp, pos, &mods) {
         return true;
     }
     // A third quick click is counted as a triple, not a double (a click elsewhere in between still
@@ -345,12 +397,6 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         app.canvas.dragging = true;
         app.ui.context_menu = None;
         app.ui.tool_flyout = None;
-        // Clicking the canvas takes focus from panel fields.
-        ctx.memory_mut(|m| {
-            if let Some(f) = m.focused() {
-                m.surrender_focus(f);
-            }
-        });
         Some(PointerKind::Down)
     } else if app.canvas.dragging && primary_released {
         app.canvas.dragging = false;
@@ -394,12 +440,21 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
         }
     }
+    frame_for_ink_hold(app, &ctx);
     // Padding hover changes the cursor without skipping the normal hover and context-menu paths.
     if let Some(cursor) = handle_cursor {
         ctx.set_cursor_icon(cursor);
         false
     } else {
         true
+    }
+}
+
+/// A marker or highlighter stroke resting under the held button turns into a shape after a moment
+/// (#2641): a frame then sends the move that does it, though the pointer is still.
+fn frame_for_ink_hold(app: &FigApp, ctx: &egui::Context) {
+    if let Some(wait) = app.session.ink_hold_wait() {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -412,6 +467,18 @@ fn pan_past_edge(app: &mut FigApp, ctx: &egui::Context, mods: &egui::Modifiers) 
     {
         send(app, PointerKind::Move, at, mods);
     }
+}
+
+/// A double- or triple-click in crop mode stays in crop mode (it would edit the points), and is
+/// taken here. Its last press may have begun a resize on a side of the layer: its release ends that.
+fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mods: &egui::Modifiers) -> bool {
+    if app.ui.crop.is_none() || !(resp.double_clicked() || resp.triple_clicked()) {
+        return false;
+    }
+    if std::mem::take(&mut app.canvas.dragging) {
+        send(app, PointerKind::Up, pos, mods);
+    }
+    true
 }
 
 fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
@@ -447,7 +514,9 @@ pub fn open_context_menu(app: &mut FigApp, pos: Pos2, deep: bool) {
         let (doc, page, sel, zoom) = (ds.doc.clone(), ds.page, ds.selection.clone(), ds.view.zoom.max(1e-6));
         // A frame's name label is the frame, as on a press, even where it sits over a section.
         let label = figcraft_engine::tools::label_at(&doc, page, &app.session.tool.labels, p);
-        let hit = app.session.hit(&doc, page, p, 2.0 / zoom);
+        // A locked layer is picked too: the menu's Lock/Unlock then unlocks it.
+        let opts = figcraft_doc::geometry::HitOpts { deep, locked: true };
+        let hit = app.session.hit_pick_opts(&doc, page, p, 2.0 / zoom, opts);
         let target = label.or_else(|| hit.map(|leaf| figcraft_doc::geometry::select_target(&doc, leaf, &sel, deep)));
         if let Some(target) = target
             && !sel.contains(&target)

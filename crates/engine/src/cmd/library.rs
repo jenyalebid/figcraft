@@ -15,7 +15,8 @@ use crate::library::{
     Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
     is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
 };
-use crate::library_server::{archive, is_server_link, read_archive, shown_path};
+use crate::library_relink::{matches, relink, unlinked};
+use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
 use crate::params::{boolean, get, id_of, num, req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -32,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these], exclude? [same]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
             true,
             publish_cmd
         ),
@@ -53,21 +54,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.add",
             "Add library",
-            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough)}",
+            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document)}",
             true,
             add
         ),
         spec!(
             "library.usage",
             "Library usage",
-            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period (an insertion is an instance placed, pasted or duplicated)",
+            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments}], variables: [{id, name, collection, layers, files, insertions, detachments}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
             false,
             usage_cmd
         ),
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -98,6 +99,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? [library ids; all when omitted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
+        ),
+        spec!(
+            "library.relink",
+            "Link instances to library",
+            "{library? (an enabled library: id, name or path; all enabled ones when omitted)}  makes each frame an import left for an instance of a library component (it keeps that component's key) an instance of the library's component with that key, copied in (overrides found by comparing values) → {linked, unlinked (frames still waiting: no enabled library has their component), skipped: [{id, name, error}] (enabled libraries that couldn't be read)}",
+            true,
+            relink_cmd
         ),
         spec!(
             "library.place",
@@ -224,7 +232,7 @@ fn component_arg(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryLink, 
 
 /// The `library` and a published variable named by `param` (id, else name): (library, the
 /// variable's id in the library).
-fn variable_arg(s: &mut Session, cmd: &str, p: &Value, param: &str) -> Result<(Arc<PublishedLibrary>, VariableId)> {
+pub(crate) fn variable_arg(s: &mut Session, cmd: &str, p: &Value, param: &str) -> Result<(Arc<PublishedLibrary>, VariableId)> {
     let (link, lib) = library(s, cmd, p)?;
     let key = req_string(cmd, p, param)?;
     let id = published_variables(&lib).find(|v| v.id == key).or_else(|| published_variables(&lib).find(|v| v.name == key)).map(|v| v.id.clone());
@@ -233,7 +241,7 @@ fn variable_arg(s: &mut Session, cmd: &str, p: &Value, param: &str) -> Result<(A
 }
 
 /// Copy library variable `key` in (with what it aliases); its local id.
-fn import_variable(s: &mut Session, lib: &PublishedLibrary, key: &str) -> Result<VariableId> {
+pub(crate) fn import_variable(s: &mut Session, lib: &PublishedLibrary, key: &str) -> Result<VariableId> {
     let map = import_variables(s.doc_mut()?, lib, &BTreeSet::from([key.to_string()]), &BTreeSet::new(), false);
     map.variables.get(key).cloned().ok_or_else(|| EngineError::Other("the variable didn't import".into()))
 }
@@ -320,11 +328,51 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
     };
     let mut sel = if get(p, "include").is_some() { pick("include")? } else { default_selection(doc, prev) };
     let x = pick("exclude")?;
+    // An asset the last version offered stops being offered only when `exclude` names it: an
+    // `include` that lists one changed component would otherwise take every other component,
+    // style and collection out of the library.
+    if get(p, "include").is_some()
+        && let Some(prev) = prev
+    {
+        let left_out = withdrawn(doc, prev, &all, &sel, &x);
+        if !left_out.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "the last version offered {} that `include` leaves out: add their ids (in brackets) to `include` to keep offering them, or to `exclude` to stop",
+                    left_out.join(", ")
+                ),
+            ));
+        }
+    }
     sel.components.retain(|c| !x.components.contains(c));
     sel.styles.retain(|s| !x.styles.contains(s));
     sel.collections.retain(|c| !x.collections.contains(c));
     let description = string(p, "description").map(|d| d.trim().chars().take(MAX_DESCRIPTION).collect());
     Ok((sel, description))
+}
+
+/// The assets `prev` offered that are still publishable (`all`) and not hidden, but neither `sel`
+/// nor `exclude` lists: each `"name" (id)`, its name as `doc` has it now and its id as `include` and
+/// `exclude` take it. The id, since a name can be shared or read as a style or collection id.
+fn withdrawn(doc: &Document, prev: &LibraryManifest, all: &Selection, sel: &Selection, exclude: &Selection) -> Vec<String> {
+    let shown = |name: Option<&str>, id: Value| name.filter(|n| !crate::library::hidden_name(n)).map(|n| format!("\"{n}\" ({id})"));
+    let components = prev
+        .components
+        .iter()
+        .filter(|a| a.published && all.components.contains(&a.id) && !sel.components.contains(&a.id) && !exclude.components.contains(&a.id))
+        .filter_map(|a| shown(doc.node(a.id).map(|n| n.name.as_str()), json!(a.id.0)));
+    let styles = prev
+        .styles
+        .iter()
+        .filter(|st| st.published && all.styles.contains(&st.id) && !sel.styles.contains(&st.id) && !exclude.styles.contains(&st.id))
+        .filter_map(|st| shown(doc.style(&st.id).map(|x| x.name.as_str()), json!(st.id)));
+    let collections = prev
+        .collections
+        .iter()
+        .filter(|c| c.published && all.collections.contains(&c.id) && !sel.collections.contains(&c.id) && !exclude.collections.contains(&c.id))
+        .filter_map(|c| shown(doc.variables.collection_by_id(&c.id).map(|x| x.name.as_str()), json!(c.id)));
+    components.chain(styles).chain(collections).collect()
 }
 
 /// What a publish answers.
@@ -439,6 +487,9 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let asset_weeks = asset_week_rows(s, &link, since)?;
     let asset_actions = asset_period(asset_weeks.as_deref().unwrap_or_default());
     let m = &lib.manifest;
+    let modes = snapshot_modes(&lib);
+    // The variables' reports, or (`modes`) their variable modes'.
+    let reported = |modes: bool| assets.iter().flatten().flat_map(|a| &a.variables).filter(move |(id, _)| is_mode_key(id) == modes);
     // Component → (instances, files using it, instances detached).
     let mut per: std::collections::BTreeMap<NodeId, (u64, u64, u64)> = std::collections::BTreeMap::new();
     let mut rows = Vec::new();
@@ -484,13 +535,14 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         "components": components,
         "assetsKnown": assets.is_some(),
         "assetActionsKnown": asset_weeks.is_some(),
-        "styles": asset_rows(assets.iter().flatten().map(|a| &a.styles), &asset_actions, |id| {
+        "styles": asset_rows(assets.iter().flatten().flat_map(|a| &a.styles), &asset_actions, |id| {
             m.style(id).map(|x| json!({"name": x.name, "type": x.kind}))
         }),
-        "variables": asset_rows(assets.iter().flatten().map(|a| &a.variables), &asset_actions, |id| {
+        "variables": asset_rows(reported(false), &asset_actions, |id| {
             let v = m.variable(id)?;
             Some(json!({"name": v.name, "collection": m.collection(&v.collection).map(|c| c.name.clone())}))
         }),
+        "modes": mode_rows(asset_rows(reported(true), &asset_actions, |id| modes.get(id).cloned())),
     }))
 }
 
@@ -515,16 +567,33 @@ fn asset_period(weeks: &[WeekActions<String>]) -> std::collections::BTreeMap<&st
     per
 }
 
-/// The style or variable reports' totals, the most used first: each one's `id`, `layers`, `files`,
-/// `insertions` and `detachments` in the period, with what `describe` says of it (nothing for one
-/// no longer published). One only inserted or detached is listed too, when it's of this kind.
+/// The variable modes of library `lib`'s collections by their reported keys
+/// ([`mode_key`]), each with its name and its collection's.
+fn snapshot_modes(lib: &PublishedLibrary) -> std::collections::HashMap<String, Value> {
+    let collections = lib.doc.variables.collections.iter().filter_map(|c| Some((c, lib.manifest.collection(&c.id)?)));
+    collections.flat_map(|(c, named)| c.modes.iter().map(|x| (mode_key(&c.id, &x.id), json!({"name": x.name, "collection": named.name})))).collect()
+}
+
+/// Variable mode rows of [`asset_rows`]: a mode is set, never detached, so they have no
+/// detachments.
+fn mode_rows(mut rows: Vec<Value>) -> Vec<Value> {
+    for r in rows.iter_mut().filter_map(Value::as_object_mut) {
+        r.remove("detachments");
+    }
+    rows
+}
+
+/// The style, variable or variable mode reports' totals (each file's count of one), the most used
+/// first: each one's `id`, `layers`, `files`, `insertions` and `detachments` in the period, with
+/// what `describe` says of it (nothing for one no longer published). One only inserted or
+/// detached is listed too, when it's of this kind.
 fn asset_rows<'a>(
-    reports: impl Iterator<Item = &'a Vec<(String, u32)>>,
+    reports: impl Iterator<Item = &'a (String, u32)>,
     actions: &std::collections::BTreeMap<&str, (u64, u64)>,
     describe: impl Fn(&str) -> Option<Value>,
 ) -> Vec<Value> {
     let mut per = std::collections::BTreeMap::<&str, (u64, u64)>::new();
-    for (id, n) in reports.flatten() {
+    for (id, n) in reports {
         let e = per.entry(id).or_default();
         e.0 += u64::from(*n);
         e.1 += 1;
@@ -599,7 +668,9 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`from` and `to` are the same library"));
     }
     let r = crate::library_swap::swap_library(s.doc_mut()?, &from, &lib)?;
-    Ok(json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "removed": r.removed}))
+    Ok(
+        json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "dropped": r.dropped, "removed": r.removed}),
+    )
 }
 
 fn assets_json(lib: &PublishedLibrary) -> Value {
@@ -810,6 +881,38 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         "variables": done.variables.len(),
         "skipped": skipped,
     }))
+}
+
+fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.relink";
+    let named = string(p, "library");
+    let links: Vec<LibraryLink> = match &named {
+        Some(k) => vec![find_link(s.doc()?, k).cloned().ok_or_else(|| bad(cmd, format!("no enabled library `{k}` (library.add enables one)")))?],
+        None if s.doc()?.libraries.enabled.is_empty() => {
+            return Err(EngineError::Disabled(cmd.into(), "no library is enabled: add the library file first (library.add)".into()));
+        }
+        None => s.doc()?.libraries.enabled.clone(),
+    };
+    let (mut linked, mut skipped) = (0, Vec::new());
+    for l in links {
+        if unlinked(s.doc()?) == 0 {
+            break;
+        }
+        let lib = match library(s, cmd, &json!({"library": l.id})) {
+            Ok((_, lib)) => lib,
+            Err(e) if named.is_none() => {
+                skipped.push(json!({"id": l.id, "name": l.name, "error": e.to_string()}));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        // Untouched unless something links, so a run that links nothing is no undo step.
+        let found = matches(s.doc()?, &lib);
+        if !found.is_empty() {
+            linked += relink(s.doc_mut()?, &lib, found)?;
+        }
+    }
+    Ok(json!({"linked": linked, "unlinked": unlinked(s.doc()?), "skipped": skipped}))
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {

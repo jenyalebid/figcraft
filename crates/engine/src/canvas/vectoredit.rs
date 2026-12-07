@@ -9,7 +9,11 @@
 
 #[cfg(test)]
 mod align_tests;
+#[cfg(test)]
+mod alt_tests;
 pub mod ops;
+#[cfg(test)]
+mod pen_wobble_tests;
 pub(crate) mod point_snap;
 mod pointer;
 #[cfg(test)]
@@ -113,6 +117,8 @@ pub struct VectorEdit {
     /// The other layers in edit mode (several vectors edited at once), each with its own points.
     pub others: Vec<EditPart>,
     pub tool: VTool,
+    /// Rotation of the selection's canvas box in page space, in counter-clockwise degrees.
+    pub(crate) box_angle: f64,
     /// Pen: the point the next click continues from.
     pub anchor: Option<usize>,
     /// Pen: the outgoing handle dragged out of `anchor`, used by the next segment.
@@ -161,6 +167,7 @@ impl VectorEdit {
             handles: vec![],
             others: vec![],
             tool: VTool::Move,
+            box_angle: 0.0,
             anchor: None,
             pen_out: None,
             width_point: None,
@@ -221,8 +228,12 @@ impl VectorEdit {
     /// longer vectors. False when the active layer is.
     pub fn clamp_doc(&mut self, doc: &Document) -> bool {
         let Some(net) = network(doc, self.id) else { return false };
+        let parts = (self.box_angle != 0.0).then(|| self.box_selection());
         self.clamp(net);
         self.others.retain_mut(|o| network(doc, o.id).map(|n| o.clamp(n)).is_some());
+        if parts.is_some_and(|parts| parts != self.box_selection()) {
+            self.box_angle = 0.0;
+        }
         true
     }
 
@@ -231,6 +242,14 @@ impl VectorEdit {
         std::iter::once(EditPart { id: self.id, vertices: self.vertices.clone(), segments: self.segments.clone() })
             .chain(self.others.clone())
             .collect()
+    }
+
+    /// The same point selection can have a different active layer.
+    fn box_selection(&self) -> Vec<EditPart> {
+        let mut parts = self.parts();
+        parts.retain(|part| !part.is_empty());
+        parts.sort_unstable_by_key(|part| part.id);
+        parts
     }
 
     /// Whether `id` is one of the edited layers.
@@ -263,6 +282,7 @@ impl VectorEdit {
 
     /// Clear the points, segments, handles and regions selected in every layer.
     pub fn clear_selection(&mut self) {
+        self.box_angle = 0.0;
         self.vertices.clear();
         self.segments.clear();
         self.handles.clear();
@@ -313,6 +333,9 @@ pub struct HandleLine {
 pub struct EditOverlay {
     /// Cubic control points per segment.
     pub segments: Vec<[[f64; 2]; 4]>,
+    /// The straight edge across each open fill loop's gap, from its end to its start: the fill
+    /// closes the loop there (a cut leaves its pieces filled), so the outline is drawn closed (#3104).
+    pub fill_edges: Vec<[[f64; 2]; 2]>,
     pub vertices: Vec<[f64; 2]>,
     pub handles: Vec<HandleLine>,
     pub selected_vertices: Vec<usize>,
@@ -341,12 +364,15 @@ pub fn ensure_vector(doc: &mut Document, id: NodeId) -> Result<()> {
         }
     }
     let node = doc.get_mut(id)?;
-    node.kind = NodeKind::Vector { network: net };
+    node.kind = NodeKind::Vector { network: net.into() };
     node.children.clear();
     if matches!(n.kind, NodeKind::Line) {
         node.stroke.align = StrokeAlign::Center;
     }
     node.corners = Corners::default();
+    // A vector draws one weight all round (#3086); a side's binding would set them again.
+    node.stroke.sides = None;
+    node.bound.retain(|k, _| !crate::cmd::props::STROKE_SIDES.contains(&k.as_str()));
     refit(doc, id)?;
     Ok(())
 }
@@ -489,6 +515,24 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         [q.x, q.y]
     };
     let segments = (0..net.segments.len()).filter_map(|i| net.cubic(i)).map(|c| [p(c.p0), p(c.p1), p(c.p2), p(c.p3)]).collect();
+    // The loops as the fill draws them: rounded with the layer's smoothing, an open loop follows a
+    // segment joining its ends.
+    let smoothing = doc.node(ve.id).map_or(0.0, |n| n.corners.smoothing);
+    let drawn = figcraft_doc::geometry::drawn_network(net, smoothing);
+    let filled = drawn.as_ref();
+    let fill_edges = filled
+        .regions
+        .iter()
+        .flat_map(|r| &r.loops)
+        .filter_map(|lp| {
+            let walk = filled.loop_walk(lp);
+            let (&(first, first_back), &(last, last_back)) = (walk.first()?, walk.last()?);
+            let start = filled.segments.get(first).map(|s| if first_back { s.b } else { s.a })?;
+            let end = filled.segments.get(last).map(|s| if last_back { s.a } else { s.b })?;
+            let (a, b) = (filled.vertices.get(end)?.point(), filled.vertices.get(start)?.point());
+            (a != b).then(|| [p(a), p(b)])
+        })
+        .collect();
     let vertices = net.vertices.iter().map(|v| p(v.point())).collect();
     let handles = visible_handles(net, ve)
         .into_iter()
@@ -501,6 +545,7 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         .collect();
     Some(EditOverlay {
         segments,
+        fill_edges,
         vertices,
         handles,
         selected_vertices: ve.shown_vertices(),
@@ -594,7 +639,11 @@ pub fn editing(s: &Session) -> Result<VectorEdit> {
 pub(crate) fn set_state(s: &mut Session, f: impl FnOnce(&mut VectorEdit)) -> Result<()> {
     let ds = s.ds_mut()?;
     if let Some(ve) = ds.vector_edit.as_mut() {
+        let parts = (ve.box_angle != 0.0).then(|| ve.box_selection());
         f(ve);
+        if parts.is_some_and(|parts| parts != ve.box_selection()) {
+            ve.box_angle = 0.0;
+        }
     }
     ds.revision += 1;
     Ok(())
@@ -642,10 +691,12 @@ fn index(cmd: &str, p: &Value, key: &str) -> Result<usize> {
 }
 
 /// Delete the points and segments of `parts` (`heal` keeps paths through deleted points closed).
-pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, heal: bool) -> Result<()> {
+pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, heal: bool, then_select_next: bool) -> Result<()> {
     let doc = s.doc_mut()?;
+    let mut next = Vec::new();
     for EditPart { id, vertices: verts, segments: segs } in parts {
-        edit(doc, id, |net| {
+        let following = edit(doc, id, |net| {
+            let following = if then_select_next { points_following(net, &verts) } else { Vec::new() };
             // Segments first (their indices refer to the network before points go).
             let segs: Vec<usize> =
                 segs.into_iter().filter(|si| net.segments.get(*si).is_some_and(|x| !verts.contains(&x.a) && !verts.contains(&x.b))).collect();
@@ -654,13 +705,50 @@ pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, heal: bool
             // Point indices may have shifted: find them again by position.
             let now: Vec<usize> = pts.iter().filter_map(|p| net.vertices.iter().position(|v| v.point() == *p)).collect();
             ops::delete_vertices(net, &now, heal);
+            following.iter().filter_map(|p| net.vertices.iter().position(|v| v.point() == *p)).collect::<Vec<usize>>()
         })?;
+        next.push((id, following));
     }
     set_state(s, |ve| {
         ve.clear_selection();
         ve.anchor = None;
         ve.pen_out = None;
+        for (id, following) in next {
+            if id == ve.id {
+                ve.vertices = following;
+            } else if let Some(o) = ve.others.iter_mut().find(|o| o.id == id) {
+                o.vertices = following;
+            }
+        }
     })
+}
+
+fn points_following(net: &VectorNetwork, deleted: &[usize]) -> Vec<Point> {
+    let step = |from: usize, forward: bool| {
+        net.segments.iter().find_map(|sg| match forward {
+            true => (sg.a == from).then_some(sg.b),
+            false => (sg.b == from).then_some(sg.a),
+        })
+    };
+    let mut out: Vec<Point> = Vec::new();
+    for &v in deleted {
+        let found = [true, false].into_iter().find_map(|forward| {
+            let mut at = v;
+            for _ in 0..net.vertices.len() {
+                at = step(at, forward)?;
+                if !deleted.contains(&at) {
+                    return Some(at);
+                }
+            }
+            None
+        });
+        if let Some(p) = found.and_then(|i| net.vertices.get(i)).map(|x| x.point())
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// The points a command acts on, per layer: `vertices` names points of the active layer; without
@@ -1112,7 +1200,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("vector.deleteHeal", "Delete and heal selection", "{vertices?} (default the selected points of every edited layer)", true, |s, p| {
             let parts = point_sets(s, p, false)?.into_iter().map(|(id, vertices)| EditPart { id, vertices, segments: vec![] }).collect();
-            delete_selection(s, parts, true)?;
+            delete_selection(s, parts, true, true)?;
             Ok(json!({"ok": true}))
         }),
         spec!("vector.edit.delete", "Delete points", "{vertices?, segments?} (default the selection in every edited layer)", true, |s, p| {
@@ -1121,7 +1209,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 (None, None) => ve.parts(),
                 (v, sg) => vec![EditPart { id: ve.id, vertices: v.unwrap_or_default(), segments: sg.unwrap_or_default() }],
             };
-            delete_selection(s, parts, false)?;
+            delete_selection(s, parts, false, true)?;
             Ok(json!({"ok": true}))
         }),
         spec!("vector.edit.cornerRadius", "Point corner radius", "{radius, vertices?}", true, |s, p| {

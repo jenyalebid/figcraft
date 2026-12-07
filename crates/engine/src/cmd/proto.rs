@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.add",
             "Add interaction",
-            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}, dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run, up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
+            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run, up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
             true,
             add
         ),
@@ -119,16 +119,30 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.present",
             "Present",
-            "{start? (frame id; default: the selected frame, else the first flow, else the first frame)}",
+            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame)}",
             false,
             |s, p| { open_player(s, p, "proto.present", "present") }
         ),
         spec!(
+            "proto.link",
+            "Copy prototype link",
+            "{start? (frame id; default as proto.present)}  → {link, start}: a link to the prototype from that frame (`figcraft://present/<frame id>`); proto.present {link} or pasting it in the file presents from there",
+            false,
+            |s, p| {
+                let start = start_frame(s, p, "proto.link")?;
+                Ok(json!({"link": present_link(start), "start": start}))
+            }
+        ),
+        spec!(
             "proto.preview",
             "Open prototype preview",
-            "{start? (frame id; default as proto.present)}  a floating preview pane over the canvas that follows edits live",
+            "{start? (frame id; default as proto.present), window? (true: in an OS window of its own, for another screen, where the app can open one; default false)}  a floating preview pane over the canvas that follows edits live",
             false,
-            |s, p| open_player(s, p, "proto.preview", "preview")
+            |s, p| {
+                let start = start_frame(s, p, "proto.preview")?;
+                s.request_ui("preview", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                Ok(json!({"start": start}))
+            }
         ),
         spec!("proto.closePreview", "Close prototype preview", "{}", false, |s, _| {
             s.request_ui("preview.close", json!({}));
@@ -310,11 +324,37 @@ fn rotation_of(v: &Value) -> Option<DeviceRotation> {
     }
 }
 
-/// Ask the UI to present (full screen or in the preview pane) from `start`, else the selected
-/// top-level frame, the page's first flow or its first frame.
+/// Links to a prototype from one of its frames: `figcraft://present/<frame id>`.
+pub const PRESENT_LINK: &str = "figcraft://present/";
+
+/// The link to the prototype from `frame` (Cmd/Ctrl+L in the presenter, `proto.link`).
+pub fn present_link(frame: NodeId) -> String {
+    format!("{PRESENT_LINK}{}", frame.0)
+}
+
+/// The frame a prototype link starts at (`None` for anything else).
+pub fn parse_present_link(s: &str) -> Option<NodeId> {
+    let digits = s.trim().strip_prefix(PRESENT_LINK)?.trim_end_matches('/');
+    // Digits only: `u64::parse` would also accept a leading '+'.
+    digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits)?.parse().ok().map(NodeId)
+}
+
+/// Ask the UI to present (full screen or in the preview pane) from [`start_frame`].
 fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value> {
+    let start = start_frame(s, p, cmd)?;
+    s.request_ui(ui, json!({"start": start}));
+    Ok(json!({"start": start}))
+}
+
+/// The frame a presentation starts at: `link`'s or `start`'s top-level frame, else the selected
+/// frame, else the page's first flow, else its first frame.
+fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     let ds = s.ds()?;
-    let start = match id(p, "start") {
+    let link = match string(p, "link") {
+        Some(l) => Some(parse_present_link(&l).ok_or_else(|| bad(cmd, "link: a prototype link, figcraft://present/<frame id>"))?),
+        None => None,
+    };
+    Ok(match link.or_else(|| id(p, "start")) {
         // A layer inside a frame presents its top-level frame.
         Some(f) => ds.doc.top_level_frame(f).ok_or_else(|| bad(cmd, "`start` isn't a frame or inside one"))?,
         None => ds
@@ -327,9 +367,7 @@ fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value>
             })
             .or_else(|| ds.doc.top_frames(ds.page).first().copied())
             .ok_or_else(|| bad(cmd, "no frame to present"))?,
-    };
-    s.request_ui(ui, json!({"start": start}));
-    Ok(json!({"start": start}))
+    })
 }
 
 /// Every node an action points at must exist.
@@ -345,6 +383,7 @@ pub(crate) fn check_action_dests(cmd: &str, doc: &Document, actions: &[Action]) 
         {
             return Err(bad(cmd, format!("destination {d} doesn't exist")));
         }
+        super::proto_video::check_action(cmd, doc, a)?;
     }
     Ok(())
 }
@@ -435,6 +474,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     check_dests(cmd, s, &it)?;
     let mut index = 0;
     for i in req_targets(cmd, s, p)? {
+        super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
         let n = s.doc_mut()?.get_mut(i)?;
         n.interactions.push(it.clone());
         index = n.interactions.len() - 1;
@@ -491,6 +531,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "an interaction needs an action"));
         }
         check_dests(cmd, s, &it)?;
+        super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
         if let Some(slot) = s.doc_mut()?.get_mut(i)?.interactions.get_mut(k) {
             *slot = it;
             hit = true;

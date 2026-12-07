@@ -10,8 +10,8 @@ use super::{CommandSpec, ok};
 use crate::components::{
     OVERRIDE_GROUPS, PROP_BINDING, SLOT, copy_group, create_instance, create_instance_at, default_props, default_variant, exposed_copies,
     find_variant, inside_instance, instances_of, is_slot, keep_text_overrides, owning_component, owning_instance, prop_default_value,
-    rebase_instance, root_instance, set_boolean_default, slot_edited, slot_name, slots_of, takes_value, unlink_layers, variant_conflicts,
-    variant_name, variant_options, variant_props, variant_set,
+    rebase_instance, root_instance, set_boolean_default, set_value_default, slot_edited, slot_name, slots_of, takes_value, unlink_layers,
+    variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use crate::params::{boolean, get, id, id_of, num, req_id, req_num, req_string, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -24,9 +24,9 @@ use instance::{detach, make_slot, push_changes, remove_slot, reset_instance, res
 pub(crate) use instance::{swap_at, swap_instance};
 use props::{add_prop, bind_prop, delete_prop, edit_prop, set_props};
 pub(crate) use props::{apply_prop_bindings, check_prop_binding, describe_props};
+pub(crate) use variants::fit_set;
 use variants::{add_variant, combine, create_set};
 pub use variants::{can_add_variant, can_combine_variants, can_create_set};
-
 /// `component.hideWhenPublishing`: the leading `.` of the names of this file's components and
 /// sets (those `ids` are or are in), put on or taken off.
 fn hide_when_publishing(s: &mut Session, p: &Value) -> Result<Value> {
@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.create",
             "Create component",
-            "{ids?}  (one frame/group becomes a component; several layers are wrapped in one)",
+            "{ids?}  (one frame/group becomes a component; several layers are wrapped in one; one component or component set is refused (Disabled))",
             true,
             create
         ),
@@ -89,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.addVariant",
             "Add variant",
-            "{id? (component set, variant, or a main component not in a set yet: it becomes a set of itself and the new variant), property?, value?}  (duplicates the variant; `property`=`value` names the new one)",
+            "{id? (component set, variant, or a main component not in a set yet: it becomes a set of itself and the new variant), property?, value?, beside?}  (duplicates the variant; `property`=`value` names the new one; `beside`: true puts the copy next to the variant, named after its first value with \" copy\")",
             true,
             add_variant
         ),
@@ -372,12 +372,39 @@ pub(crate) fn main_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     }
 }
 
+/// Why `component.create` can't make a component of `ids`, if it can't: layers inside an instance,
+/// or one layer that already is a component or component set (it would only be wrapped in a second
+/// main, #892).
+fn create_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
+    let distinct: Vec<NodeId> = ids.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    if distinct.iter().any(|i| inside_instance(doc, *i)) {
+        Some("layers inside an instance can't become components")
+    } else if let [only] = roots(doc, &distinct).as_slice()
+        && doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
+    {
+        Some("the layer already is a component")
+    } else {
+        None
+    }
+}
+
+/// Whether "Create component" is on offer for `ids`: layers that [`create_refusal`] lets through.
+pub fn can_create(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.contains(*i)) && create_refusal(doc, ids).is_none()
+}
+
+/// Whether "Create multiple components" is on offer for `ids`: it makes one component of each
+/// layer, so every layer on its own must be one "Create component" takes.
+pub fn can_create_multiple(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| can_create(doc, &[*i]))
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.create";
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    if ids.iter().any(|i| inside_instance(doc, *i)) {
-        return Err(EngineError::Disabled(cmd.into(), "layers inside an instance can't become components".into()));
+    if let Some(why) = create_refusal(doc, &ids) {
+        return Err(EngineError::Disabled(cmd.into(), why.into()));
     }
     let ids = z_sorted(doc, &roots(doc, &ids));
     let target = if ids.len() == 1 && ids.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame | NodeKind::Group)) {
@@ -403,6 +430,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let n = doc.get_mut(target)?;
     let was_group = matches!(n.kind, NodeKind::Group);
     n.kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    // A new component is not the main it was made from.
+    n.drop_figma_identity();
     if was_group {
         n.fills.clear();
         n.clip = false;

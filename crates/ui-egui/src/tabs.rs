@@ -22,6 +22,8 @@ const OVERFLOW_WIDTH: f32 = 32.0;
 const BAR_ICON: f32 = 20.0;
 /// Size of the new tab and theme buttons that hold their icons.
 const BAR_BUTTON: f32 = 32.0;
+/// The notifications bell's place left of the theme toggle (centre to centre).
+const BELL_ROOM: f32 = BAR_BUTTON + 2.0;
 /// Size of a tab's close cross.
 const CLOSE_ICON: f32 = 12.0;
 /// Room kept for a tab's live mark.
@@ -113,8 +115,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::top("tab_bar").exact_size(HEIGHT).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
         let rect = ui.max_rect();
-        let buttons_w = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { 0.0 };
-        let mut x = rect.min.x + if app.ui.title_bar == TitleBar::Inset { 76.0 } else { 8.0 };
+        let (left_w, buttons_w) = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { (0.0, 0.0) };
+        let mut x = rect.min.x + left_w + if app.ui.title_bar == TitleBar::Inset { 76.0 } else { 8.0 };
         x += home_tab(app, ui, &t, x, rect);
         ui.painter().line_segment([pos2(x, rect.min.y), pos2(x, rect.max.y)], Stroke::new(1.0, t.border));
         let document_tabs: Vec<usize> = app.session.docs.iter().enumerate().filter_map(|(i, d)| app.shows(d.uid).then_some(i)).collect();
@@ -129,8 +131,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             motion.opening.clone()
         });
         let preferred: Vec<f32> = document_tabs.iter().map(|&i| preferred_width(app, i)).collect();
-        // Leave the new-tab button, theme toggle, window controls and a draggable gap free.
-        let room = (rect.max.x - buttons_w - 70.0 - x - 34.0).max(0.0);
+        // Leave the new-tab button, bell, theme toggle, window controls and a draggable gap free.
+        let room = (rect.max.x - buttons_w - 70.0 - x - 34.0 - BELL_ROOM).max(0.0);
         let present_pref: Vec<f32> = app.ui.presents.iter().map(present_tab_width).collect();
         let present_on = app.ui.present.as_ref().and(app.ui.present_active);
         let active_present = present_on.and_then(|id| app.ui.presents.iter().position(|p| p.id == id));
@@ -149,6 +151,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let mut close = None;
         // A tab dragged off the strip, or "Open in new window", moves to a window of its own.
         let mut detach = None;
+        // Copy file ID: the file's link (`figcraft://file/<id>`), which an agent's call takes as its
+        // `document`.
+        let mut copy_id = None;
         let mut dragging = None;
         let mut dropped = None;
         let several = !ui.ctx().embed_viewports();
@@ -172,28 +177,30 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 Some(TabGesture::Drag(p)) => dragging = Some((i, p)),
                 None => {}
             }
-            if several {
-                // The tab strip's own menu takes the theme like its overflow menus (the in-app
-                // menus stay dark, #843): its rows read on the white popup of the light theme.
-                crate::right::context_popup(&resp).show(|ui| {
-                    if crate::right::menu_item(ui, tr("Open in new window"), "") {
-                        detach = Some((i, None));
-                        ui.close();
-                    }
-                });
+            match tab_menu(ui, &resp, r, d.uid, several) {
+                Some(TabMenuChoice::NewWindow) => detach = Some((i, None)),
+                Some(TabMenuChoice::CopyId) => copy_id = Some(d.uid),
+                None => {}
             }
-            let label = if lost { trf("{name}, disconnected from its live session", &[("name", name)]) } else { tab_label(name, live) };
-            let resp = if live.is_some() || lost { resp.on_hover_text(&label) } else { resp };
+            let branch_parent =
+                d.branch_of.as_ref().and_then(|(main, _)| app.session.docs.iter().find(|m| m.uid == *main)).map(|m| m.doc.name.as_str());
+            let upload = crate::live::tab_upload(app, ui.ctx(), d.uid);
+            let label =
+                if lost { trf("{name}, disconnected from its live session", &[("name", name)]) } else { tab_label(name, branch_parent, live) };
+            let label = crate::live::with_upload(label, upload.as_ref());
+            let resp = if live.is_some() || lost || branch_parent.is_some() || upload.is_some() { resp.on_hover_text(&label) } else { resp };
             crate::a11y::tab(&resp, &label, active);
             let progress = open_progress(&opening, d.uid, now);
             let tab = TabPaint {
                 name,
                 kind: d.doc.kind,
+                branch: d.branch_of.is_some(),
                 rects: [r, close_r],
                 width: w,
                 state: [active, resp.hovered(), cresp.hovered(), dirty],
                 live,
                 lost,
+                upload: upload.map(|(_, done)| done),
                 progress,
             };
             paint_tab(ui, &t, &tab);
@@ -256,8 +263,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             app.ui.home = false;
         }
         let theme_r = theme_toggle(app, ui, &t, rect, buttons_w);
+        let bell_r = crate::notices::bell(app, ui, &t, theme_r.center() - vec2(BELL_ROOM, 0.0), BAR_BUTTON, BAR_ICON);
         if app.ui.title_bar != TitleBar::Native {
-            drag_free_space(ui, rect, nr.max.x, theme_r.min.x);
+            drag_free_space(ui, rect, nr.max.x, bell_r.min.x);
         }
         if let Some(i) = switch {
             pause_present(app);
@@ -272,6 +280,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         if let Some((i, at)) = detach {
             detach_tab(app, ui, i, at);
         }
+        if let Some(uid) = copy_id {
+            crate::menus::copy_file_id(app, uid);
+        }
         if let Some((from, to)) = reorder
             && from != to
         {
@@ -284,6 +295,48 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             ui.ctx().request_repaint();
         }
     });
+}
+
+/// A row of a file tab's menu.
+enum TabMenuChoice {
+    NewWindow,
+    CopyId,
+}
+
+/// The menu of the file tab `resp` (at `rect`, file `uid`): a secondary click opens it, and so do
+/// Shift+F10 and the Menu key with the tab focused, below the tab; closed after the keyboard
+/// opened it, the tab takes the keyboard back. `several`: tabs can move to windows of their own.
+fn tab_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, uid: u64, several: bool) -> Option<TabMenuChoice> {
+    let by_keys = ui.scope_id().with(("tabmenu_keys", uid));
+    let pressed = resp.has_focus().then(|| crate::a11y::binding_pressed(ui.ctx(), &["view.contextMenu"])).flatten();
+    if let Some((_, key, m)) = pressed {
+        ui.input_mut(|i| i.consume_key(m, key));
+        ui.data_mut(|data| data.insert_temp(by_keys, true));
+    }
+    if resp.secondary_clicked() {
+        ui.data_mut(|data| data.remove_temp::<bool>(by_keys));
+    }
+    // The tab strip's own menu takes the theme like its overflow menus (the in-app menus stay
+    // dark, #843): its rows read on the white popup of the light theme.
+    let mut menu = crate::right::context_popup(resp);
+    if ui.data(|data| data.get_temp::<bool>(by_keys)).is_some() {
+        menu = menu.open_below(pressed.is_some(), rect);
+    }
+    let mut choice = None;
+    let shown = menu.show(|ui| {
+        if several && crate::right::menu_item(ui, tr("Open in new window"), "") {
+            choice = Some(TabMenuChoice::NewWindow);
+            ui.close();
+        }
+        if crate::right::menu_item(ui, tr("Copy file ID"), "") {
+            choice = Some(TabMenuChoice::CopyId);
+            ui.close();
+        }
+    });
+    if shown.is_none() && ui.data_mut(|data| data.remove_temp::<bool>(by_keys)).is_some() {
+        resp.request_focus();
+    }
+    choice
 }
 
 /// The chevron button at `at` that opens a menu of the tabs that did not fit.
@@ -300,7 +353,7 @@ fn overflow_button(ui: &mut Ui, t: &Tokens, at: egui::Pos2, salt: &str, label: &
 
 /// Only the free space between `from_x` and `to_x` drags the window (a full-bar drag target would
 /// steal tab drags); double click maximizes.
-fn drag_free_space(ui: &mut Ui, rect: Rect, from_x: f32, to_x: f32) {
+pub(crate) fn drag_free_space(ui: &mut Ui, rect: Rect, from_x: f32, to_x: f32) {
     if from_x >= to_x {
         return;
     }
@@ -330,7 +383,8 @@ fn close_tab(app: &mut FigApp, ui: &Ui, i: usize) {
 /// The Home tab at `x`; returns its width. Without inset window buttons its divider continues the
 /// icon rail's edge below (a mirrored window has the rail on the right: no edge to continue).
 fn home_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens, x: f32, rect: Rect) -> f32 {
-    let w = if app.ui.title_bar == TitleBar::Inset || app.ui.mirrored { 44.0 } else { rect.min.x + crate::layers::RAIL_WIDTH - x };
+    // Window buttons at the left end push Home past the rail, so it keeps its own width there.
+    let w = if app.ui.title_bar == TitleBar::Inset || app.ui.mirrored { 44.0 } else { (rect.min.x + crate::layers::RAIL_WIDTH - x).max(44.0) };
     let hr = Rect::from_min_size(pos2(x, rect.min.y), vec2(w, HEIGHT));
     let hresp = ui.interact(hr, ui.scope_id().with("home"), Sense::click()).tip(tr("Home"));
     let home_active = (app.ui.home || !app.has_files()) && app.ui.present.is_none();
@@ -451,12 +505,17 @@ fn preferred_width(app: &FigApp, i: usize) -> f32 {
     (regular(12.0).size * 0.6 * d.doc.name.chars().count() as f32 + 64.0 + mark_w + dot_w).clamp(120.0, 220.0)
 }
 
-/// A tab's accessible name: `name`, and in a live session whether others get in.
-fn tab_label(name: &str, live: Option<bool>) -> String {
-    match live {
-        Some(true) => trf("{name}, in a live session", &[("name", &name)]),
-        Some(false) => trf("{name}, online, open only to you", &[("name", &name)]),
+/// A tab's accessible name: `name`, its main file when a branch, and in a live session whether
+/// others get in.
+fn tab_label(name: &str, branch_of: Option<&str>, live: Option<bool>) -> String {
+    let base = match branch_of {
+        Some(file) => trf("{name}, branch of {file}", &[("name", &name), ("file", &file)]),
         None => name.to_string(),
+    };
+    match live {
+        Some(true) => trf("{name}, in a live session", &[("name", &base)]),
+        Some(false) => trf("{name}, online, open only to you", &[("name", &base)]),
+        None => base,
     }
 }
 
@@ -464,6 +523,7 @@ fn tab_label(name: &str, live: Option<bool>) -> String {
 struct TabPaint<'a> {
     name: &'a str,
     kind: figcraft_doc::FileKind,
+    branch: bool,
     /// The tab, and its close target.
     rects: [Rect; 2],
     width: f32,
@@ -473,13 +533,16 @@ struct TabPaint<'a> {
     live: Option<bool>,
     /// Disconnected from its live session.
     lost: bool,
+    /// Its changes on their way to the server: how far (`Some(None)`: a stage without a measure).
+    upload: Option<Option<f32>>,
     /// How far the opening animation is (0..=1).
     progress: f32,
 }
 
 /// Draws a document tab: background, icon, name, live mark, unsaved dot and close button.
 fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
-    let TabPaint { name, kind, rects: [r, close_r], width: w, state: [active, hovered, close_hovered, dirty], live, lost, progress } = *tab;
+    let TabPaint { name, kind, branch, rects: [r, close_r], width: w, state: [active, hovered, close_hovered, dirty], live, lost, upload, progress } =
+        *tab;
     let mark_w = if live.is_some() || lost { LIVE_MARK_WIDTH } else { 0.0 };
     let paint_r = r.translate(vec2(-28.0 * (1.0 - progress).powi(2), 0.0));
     let painter = ui.painter().with_clip_rect(r);
@@ -491,7 +554,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     icons::paint(
         &painter,
         Rect::from_center_size(pos2(paint_r.min.x + 17.0, paint_r.center().y), Vec2::splat(BAR_ICON)),
-        icons::file_mark(kind),
+        if branch { Icon::Branch } else { icons::file_mark(kind) },
         crate::theme::ACCENT.linear_multiply(progress),
     );
     // The unsaved-changes dot follows the name on screen, whichever way the name reads.
@@ -511,6 +574,10 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     }
     if dirty {
         painter.text(pos2(shown.max.x + 4.0, paint_r.center().y), Align2::LEFT_CENTER, "•", regular(12.0), t.text.linear_multiply(progress));
+    }
+    if let Some(done) = upload {
+        let bar = Rect::from_min_max(pos2(paint_r.min.x + 8.0, paint_r.max.y - 4.0), pos2(paint_r.max.x - 8.0, paint_r.max.y - 2.0));
+        crate::live::paint_upload_bar(&painter, bar, done, t);
     }
     let cr = Rect::from_center_size(close_r.center() + vec2(paint_r.min.x - r.min.x, 0.0), Vec2::splat(20.0));
     // The close target never overlaps the draggable body, including on inactive tabs.
@@ -592,7 +659,7 @@ pub fn present_owner_active(app: &FigApp) -> bool {
 }
 
 /// Puts the presenter on screen back into its tab, where it keeps its state.
-fn pause_present(app: &mut FigApp) {
+pub(crate) fn pause_present(app: &mut FigApp) {
     let Some(p) = app.ui.present.take() else { return };
     let id = app.ui.present_active;
     if let Some(t) = app.ui.presents.iter_mut().find(|t| Some(t.id) == id) {
@@ -696,26 +763,52 @@ pub fn live_lost(app: &FigApp, uid: u64) -> bool {
     live.disconnected() && live.doc_uid == Some(uid)
 }
 
-/// Minimise, maximise/restore and close at the right end of the title bar; returns their width.
-fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> f32 {
-    const W: f32 = 46.0;
+/// The window buttons at the title bar's ends, in the desktop's order and look (`UiState::captions`): square
+/// Windows buttons, or GNOME's round ones in its `button-layout` (#2277). Returns the widths taken at the left and
+/// right ends.
+fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> (f32, f32) {
+    let (left, right, close) = caption_buttons(&app.ui.captions, ui, bar);
+    if close {
+        crate::windows::request_close(app, ui.ctx());
+    }
+    (left, right)
+}
+
+/// The window buttons of the window `ui` draws in, along `bar`: Minimize and Maximize (Restore)
+/// act on that window; Close is left to the caller, as closing means something else in each
+/// window. Returns the widths taken at the left and right ends, and whether Close was clicked.
+pub(crate) fn caption_buttons(captions: &craft_window::policy::Captions, ui: &mut Ui, bar: Rect) -> (f32, f32, bool) {
+    use craft_ui::shell::{Caption, CaptionFamily, CaptionPlan};
+    /// The round buttons' disc, as libadwaita's.
+    const DISC: f32 = 24.0;
     let t = Tokens::get(ui.ctx());
     let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-    let buttons = [
-        (Icon::WinMinimize, tr("Minimize"), egui::ViewportCommand::Minimized(true)),
-        (
-            if max { Icon::WinRestore } else { Icon::WinMaximize },
-            if max { tr("Restore") } else { tr("Maximize") },
-            egui::ViewportCommand::Maximized(!max),
-        ),
-        (Icon::Close, tr("Close"), egui::ViewportCommand::Close),
-    ];
-    for (k, (icon, tip, cmd)) in buttons.into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(bar.max.x - W * (3 - k) as f32, bar.min.y), vec2(W, bar.height()));
-        let resp = ui.interact(r, ui.scope_id().with(("window_button", k)), Sense::click()).tip(tip);
-        let close = k == 2;
+    let round = captions.family != CaptionFamily::Windows;
+    let plan = CaptionPlan::new(captions, false);
+    let mut closed = false;
+    for slot in plan.place(bar, bar.min.x, bar.max.x) {
+        let (icon, tip, cmd) = match slot.caption {
+            Caption::Minimize => (Icon::WinMinimize, tr("Minimize"), egui::ViewportCommand::Minimized(true)),
+            Caption::Maximize if max => (Icon::WinRestore, tr("Restore"), egui::ViewportCommand::Maximized(false)),
+            Caption::Maximize => (Icon::WinMaximize, tr("Maximize"), egui::ViewportCommand::Maximized(true)),
+            Caption::Close => (Icon::Close, tr("Close"), egui::ViewportCommand::Close),
+            _ => continue,
+        };
+        let r = slot.rect;
+        let resp = ui.interact(r, ui.scope_id().with(("window_button", slot.caption)), Sense::click()).tip(tip);
+        let close = slot.caption == Caption::Close;
         let mut col = t.icon;
-        if resp.hovered() {
+        if round {
+            // A faint disc that darkens under the pointer, as GNOME's header bar buttons.
+            let tint = if resp.is_pointer_button_down_on() {
+                0.3
+            } else if resp.hovered() {
+                0.15
+            } else {
+                0.1
+            };
+            ui.painter().circle_filled(r.center(), DISC / 2.0, t.text.gamma_multiply(tint));
+        } else if resp.hovered() {
             // Closing turns the button red, the others take the hover tint.
             let fill = if close { Color32::from_rgb(0xE8, 0x11, 0x23) } else { t.hover };
             ui.painter().rect_filled(r, CornerRadius::ZERO, fill);
@@ -726,13 +819,13 @@ fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> f32 {
         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, col);
         if resp.clicked() {
             if close {
-                crate::windows::request_close(app, ui.ctx());
+                closed = true;
             } else {
                 ui.ctx().send_viewport_cmd(cmd);
             }
         }
     }
-    W * 3.0
+    (plan.left_width(), plan.right_width(), closed)
 }
 
 /// Invisible strips along a frameless window's edges and corners that resize it.

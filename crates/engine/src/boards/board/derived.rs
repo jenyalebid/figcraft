@@ -1,4 +1,4 @@
-use figcraft_doc::RouteEnd;
+use figcraft_doc::{RouteEnd, stamp_target_of};
 
 use super::items::shape_padding;
 use super::{
@@ -16,6 +16,7 @@ pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTree
     }
     crate::board_table::settle_resize(doc, before, touched);
     super::code::settle_code(doc, touched);
+    super::tape::settle_tape(doc, before, touched);
     for &id in touched {
         let Some(n) = doc.node(id) else { continue };
         if let Some(BoardItem::Shape { shape }) = n.board
@@ -40,12 +41,17 @@ pub(crate) fn settle_routes(doc: &mut Document, before: &Document, touched: &BTr
         return;
     }
     let hit = |doc: &Document, id: NodeId| touched.contains(&id) || doc.ancestors(id).iter().any(|a| touched.contains(a));
+    let moved = moved_areas(doc, before, touched);
+    // An elbow near an object that moved, came or went can have it in its way now, or no longer.
+    let near_moved = |id: NodeId, c: &Connector| {
+        c.routing == Routing::Elbow && c.path.is_none() && doc.world_bounds(id).is_some_and(|b| moved.iter().any(|m| m.overlaps(b)))
+    };
     let (mut connectors, mut labels) = (Vec::new(), Vec::new());
     for n in doc.nodes() {
         match &n.board {
             Some(BoardItem::Connector(c)) => {
                 let ends = [c.from.node(), c.to.node()].into_iter().flatten();
-                if hit(doc, n.id) || ends.into_iter().any(|e| !doc.contains(e) || hit(doc, e)) {
+                if hit(doc, n.id) || ends.into_iter().any(|e| !doc.contains(e) || hit(doc, e)) || near_moved(n.id, c) {
                     connectors.push((n.id, c.clone()));
                 }
             }
@@ -70,6 +76,24 @@ pub(crate) fn settle_routes(doc: &mut Document, before: &Document, touched: &BTr
     }
 }
 
+/// Where the objects an edit touched that elbows go around (or the sections and frames on the page
+/// holding them) were before it and are now (#1707).
+fn moved_areas(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Vec<Rect> {
+    let mut out = Vec::new();
+    for &id in touched {
+        for d in [before, doc] {
+            let Some(n) = d.node(id) else { continue };
+            let on_page = n.board.is_none() && n.parent.and_then(|p| d.node(p)).is_some_and(|p| p.is_page());
+            if (is_obstacle(n.board.as_ref()) || on_page)
+                && let Some(b) = d.world_bounds(id)
+            {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 /// After layout: a stamp moves with the object it sits on; one moved by itself (a drag, a nudge)
 /// sits on whatever is under its centre now; one whose object is gone, or on another page, sits on
 /// nothing and stays where it is.
@@ -89,10 +113,7 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
         let moved_itself = touched.contains(&id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
         let now = if moved_itself {
-            match (doc.page_of(id), doc.world_bounds(id)) {
-                (Some(page), Some(b)) => stamp_target(doc, page, b.center(), Some(id)),
-                _ => None,
-            }
+            doc.world_bounds(id).and_then(|b| stamp_target_of(doc, id, b.center()))
         } else if gone {
             None
         } else {
@@ -109,20 +130,9 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     }
 }
 
-/// The object a stamp at `p` on `page` sits on: the topmost layer of the page whose box holds `p`,
-/// other than stamps, connectors and their labels, ink and `except`.
-pub(crate) fn stamp_target(doc: &Document, page: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(page)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| {
-        let takes = doc.node(*c).is_some_and(|n| {
-            n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
-        });
-        takes && doc.world_bounds(*c).is_some_and(|b| b.contains(p))
-    })
-}
-
 /// Stamp `id` follows object `on` from where it was in `before`: its centre goes where the object's
-/// move takes it (the stamp itself neither turns nor scales).
+/// move takes it (the stamp itself neither turns nor scales). Where it is taken from is its centre
+/// in `before`, so a move it already made with a layer holding both (a section) isn't made twice.
 fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     // One inside its object (dropped into it before objects stopped taking layers in) already
     // moves with it.
@@ -131,7 +141,8 @@ fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     }
     let (was, is) = (before.world_transform(on), doc.world_transform(on));
     let Some(c) = doc.world_bounds(id).map(|b| b.center()) else { return };
-    let d = is * (was.inverse() * c) - c;
+    let from = before.world_bounds(id).map_or(c, |b| b.center());
+    let d = is * (was.inverse() * from) - c;
     if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
         return;
     }
@@ -263,23 +274,45 @@ pub(super) fn place_route(doc: &mut Document, id: NodeId, pts: &[Point], routing
         _ => VectorNetwork::from_points(&rel.elements().iter().filter_map(PathEl::end_point).collect::<Vec<_>>(), false),
     };
     let t = Affine::translate((b.x0, b.y0));
-    let same =
-        n.transform == t && n.width == b.width() && n.height == b.height() && matches!(&n.kind, NodeKind::Vector { network: old } if *old == network);
+    let same = n.transform == t
+        && n.width == b.width()
+        && n.height == b.height()
+        && matches!(&n.kind, NodeKind::Vector { network: old } if **old == network);
     if same {
         return;
     }
     if let Some(n) = doc.node_mut(id) {
-        n.kind = NodeKind::Vector { network };
+        n.kind = NodeKind::Vector { network: network.into() };
         n.transform = t;
         (n.width, n.height) = (b.width(), b.height());
     }
 }
 
 /// The page points connector `c` runs through (see [`figcraft_doc::route_points`]): from the
-/// middle of the side of each attached layer facing the other end (or the side it names).
+/// middle of the side of each attached layer facing the other end (or the side it names); an elbow
+/// goes around the objects in its way (#1707, [`figcraft_doc::route_around`]).
 pub fn route(doc: &Document, c: &Connector) -> Option<Vec<Point>> {
     let (from, to) = route_ends(doc, c)?;
-    figcraft_doc::route_along(from, to, c.routing, c.path.as_ref())
+    let obstacles = if c.routing == Routing::Elbow && c.path.is_none() { obstacles(doc, c) } else { Vec::new() };
+    figcraft_doc::route_around(from, to, c.routing, c.path.as_ref(), &obstacles)
+}
+
+/// What an elbow connector keeps out of besides its ends: an object on the page that takes room
+/// (a sticky, a shape, a code block, a table; not ink, stamps, text or other connectors), shown,
+/// other than its ends and what holds them. Their boxes on the page.
+fn obstacles(doc: &Document, c: &Connector) -> Vec<Rect> {
+    let ends: Vec<NodeId> = [c.from.node(), c.to.node()].into_iter().flatten().collect();
+    let Some(page) = ends.first().and_then(|e| doc.page_of(*e)) else { return Vec::new() };
+    doc.nodes()
+        .filter(|n| n.visible && is_obstacle(n.board.as_ref()) && !ends.iter().any(|e| *e == n.id || doc.is_ancestor(n.id, *e)))
+        .filter(|n| doc.page_of(n.id) == Some(page))
+        .filter_map(|n| doc.world_bounds(n.id))
+        .collect()
+}
+
+/// A board object an elbow connector goes around (#1707).
+fn is_obstacle(b: Option<&BoardItem>) -> bool {
+    matches!(b, Some(BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::CodeBlock { .. } | BoardItem::Table))
 }
 
 /// Connector `c`'s ends as they are now.

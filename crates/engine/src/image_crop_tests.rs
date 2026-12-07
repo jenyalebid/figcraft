@@ -17,7 +17,7 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
 
 /// A 200×100 synthetic image layer (every pixel differs), resized to 200×150 so Fill and Fit
 /// place the picture differently.
-fn image_layer(s: &mut Session) -> NodeId {
+pub(crate) fn image_layer(s: &mut Session) -> NodeId {
     let image = image::RgbaImage::from_fn(200, 100, |x, y| image::Rgba([x as u8, y as u8, 120, 255]));
     let mut bytes = std::io::Cursor::new(Vec::new());
     image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
@@ -157,4 +157,41 @@ fn replacing_an_image_keeps_its_fill_mode_crop_and_adjustments() {
     assert!(s.execute("image.replace", &json!({"ids": [solid], "index": 9, "data": png(4)})).is_err());
     assert!(s.execute("image.replace", &json!({"ids": [solid], "index": 0})).is_err());
     assert_eq!(fills(&s, solid), now);
+}
+
+/// A double-click on the one selected image layer, as the Move tool gets it: down, up, down, then
+/// the double-click.
+pub(crate) fn double_click(s: &mut Session, x: f64, y: f64) {
+    use crate::tools::{PointerEvent, PointerKind};
+    for kind in [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::DoubleClick, PointerKind::Up] {
+        s.pointer(&PointerEvent::at(kind, x, y, 1.0)).unwrap();
+    }
+}
+
+#[test]
+fn a_double_click_on_an_image_crops_it_with_the_fill_open_in_the_picker() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    ex(&mut s, "select.set", json!({"ids": [layer]}));
+    let before = pixels(&s, layer);
+    s.ui_requests.clear();
+    double_click(&mut s, 100.0, 75.0);
+    let PaintKind::Image(img) = &fills(&s, layer)[0].kind else { panic!("image fill") };
+    assert_eq!(img.scale_mode, ImageScaleMode::Crop, "the image is cropped");
+    assert_eq!(pixels(&s, layer), before, "the picture stays where it was");
+    assert!(s.ds().unwrap().vector_edit.is_none(), "not the layer's points");
+    let asked: Vec<_> = s.ui_requests.iter().filter(|u| u.kind == "image.crop").map(|u| u.data.clone()).collect();
+    assert_eq!(asked, vec![json!({"id": layer, "index": 0, "picker": true})], "the fill opens in the picker");
+    assert_eq!(s.selection(), vec![layer]);
+}
+
+#[test]
+fn a_double_click_on_a_shape_without_an_image_still_edits_its_points() {
+    let mut s = Session::new();
+    let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"]).unwrap();
+    ex(&mut s, "select.set", json!({"ids": [r]}));
+    s.ui_requests.clear();
+    double_click(&mut s, 50.0, 50.0);
+    assert!(s.ds().unwrap().vector_edit.is_some(), "a plain shape enters vector edit");
+    assert!(s.ui_requests.iter().all(|u| u.kind != "image.crop"));
 }
