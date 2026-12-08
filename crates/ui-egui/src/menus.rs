@@ -19,9 +19,10 @@ mod tree;
 
 pub use clipboard::paste;
 use clipboard::{figcraft_svg_export, text_layers_text};
+pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
-pub(crate) use palette::{ActionRow, command_sections, palette_sections, recent_row, run_action};
+pub(crate) use palette::{ActionRow, ShortcutAction, command_sections, palette_sections, recent_row, run_action, shortcut_action};
 pub use palette::{PaletteTab, set_palette, toggle_palette};
 pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
@@ -122,6 +123,13 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.openRecent" => {
             app.ui.home = true;
             app.ui.home_view.section = crate::home::Section::Recents;
+        }
+        // From the home screen too: the reopened file comes to the front.
+        "file.reopenClosed" => {
+            if app.run_user(id, json!({})).is_some() {
+                crate::tabs::pause_present(app);
+                app.ui.home = false;
+            }
         }
         "file.saveVersion" => crate::versions::start_save(app),
         "branch.create" => crate::versions::start_branch(app),

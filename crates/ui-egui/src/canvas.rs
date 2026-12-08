@@ -22,6 +22,7 @@ pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
 pub(crate) mod overlays;
+pub(crate) mod reflow;
 mod render;
 mod rulers;
 
@@ -37,6 +38,7 @@ pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;
 pub mod board_connect;
 pub mod board_facilitate;
+pub mod board_fit;
 pub mod comments;
 pub mod cursors;
 pub mod frame_labels;
@@ -89,6 +91,8 @@ pub struct CanvasState {
     /// ([`drag_sprite`]), and the gesture (its start document, held weakly) that can't have one.
     sprite: Option<drag_sprite::Sprite>,
     sprite_declined: Option<std::sync::Weak<figcraft_doc::Document>>,
+    /// Children of an auto layout frame a drag rearranges, drawn gliding to their new places ([`reflow`]).
+    pub(crate) reflow: reflow::Reflow,
     /// The view of the last render asked for.
     want_view: Option<figcraft_render::View>,
     /// What the last canvas render had to do (shown by `ui.inspect`).
@@ -124,10 +128,18 @@ pub struct CanvasState {
     pressure: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
+    /// Since when (egui time) a vector edit click that added a point waits to be known as a click
+    /// ([`figcraft_engine::Session::click_pending`]).
+    click_pending_since: Option<f64>,
 }
 
 #[cfg(test)]
 impl CanvasState {
+    /// Stand in for a finished render of request `seq` going on screen.
+    pub(crate) fn set_tex_seq(&mut self, seq: u64) {
+        self.tex_seq = seq;
+    }
+
     /// The layers the last submitted canvas job leaves out.
     pub(crate) fn submitted_skip(&self) -> Option<&[NodeId]> {
         self.submitted.as_ref().map(|k| k.skip.as_slice())
@@ -193,6 +205,7 @@ impl Default for CanvasState {
             submitted: None,
             sprite: None,
             sprite_declined: None,
+            reflow: reflow::Reflow::default(),
             want_view: None,
             render_work: None,
             preview_latency_ms: None,
@@ -212,6 +225,7 @@ impl Default for CanvasState {
             preedit: None,
             pressure: None,
             wheel_is_mouse: false,
+            click_pending_since: None,
         }
     }
 }
@@ -251,6 +265,11 @@ fn put_patch(image: &mut egui::ColorImage, at: [usize; 2], part: &egui::ColorIma
 }
 
 impl CanvasState {
+    /// The render request the texture answers: it changes each time a newer image goes on screen.
+    pub(crate) fn tex_seq(&self) -> u64 {
+        self.tex_seq
+    }
+
     fn requested_highlighter(&self) -> Option<u64> {
         self.submitted.as_ref().and_then(|job| job.highlighter_generation)
     }
@@ -415,9 +434,19 @@ impl FigApp {
             (preedit.doc.clone(), None)
         } else if let Some((doc, generation)) = self.session.highlighter_preview_doc() {
             (doc, Some(generation))
+        } else if let Some(doc) = crate::widgets::video_fill::canvas_doc(self, &ds.doc) {
+            // The fill picker previews a video on a copy of the document.
+            (doc, None)
         } else {
             (ds.doc.clone(), None)
         }
+    }
+
+    /// Motion's page at the playhead, which the renderer draws instead of
+    /// [`Self::canvas_document`], with the fill picker's video preview shown on it too.
+    pub(crate) fn render_preview(&mut self) -> Option<Arc<Document>> {
+        let motion = self.preview_document()?;
+        Some(crate::widgets::video_fill::over_motion(self, motion))
     }
 }
 
@@ -538,7 +567,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let dots = crate::board_bar::dots(app, bg, &t);
     // Motion previews the page at the playhead for the renderer alone: what the canvas hit-tests,
     // edits and records in undo is the real document.
-    let preview = app.preview_document();
+    let preview = app.render_preview();
+    reflow::step(app, &ctx, web_time::Instant::now());
     request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
     drag_sprite::drop_orphan(&mut app.canvas);
     // Every finished render is shown, even when a newer one is already on its way: renders finish
@@ -619,6 +649,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
+    crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
     crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
