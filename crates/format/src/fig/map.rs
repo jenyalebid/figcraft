@@ -10,7 +10,10 @@ use serde_json::Value;
 use super::kiwi::Kv;
 
 mod board_items;
+mod guides;
 mod mind_maps;
+
+pub(crate) use guides::layer_guides;
 
 /// FigCraft's board routing and text measure, for the mapping.
 struct FigGeometry;
@@ -113,6 +116,10 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
+    // leaves out: a raised footnote marker came back on the line.
+    text_positions(msg, name, &options, &mut mapped.json);
+    guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
 }
 
@@ -222,6 +229,131 @@ pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, St
         }
     }
     posters
+}
+
+/// Where [`video_interactions`] parks a video action for the shared mapper: an open-link action
+/// to this address, a number that makes it one no link of the file starts with, `:` and the
+/// action's number.
+const VIDEO_ACTION: &str = "figcraft-video-action-";
+
+/// The video actions [`video_interactions`] parked, and the address prefix it parked them under.
+pub(super) struct ParkedVideoActions {
+    prefix: String,
+    actions: Vec<Value>,
+}
+
+/// An address prefix for parked video actions that no link in `msg` starts with, so restoring
+/// them can't replace a link of the file.
+fn video_action_prefix(msg: &Kv) -> String {
+    let mut links = std::collections::BTreeSet::new();
+    let mut pending: Vec<&Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                for (k, v) in fields.iter().filter(|(k, _)| *k != "blobs") {
+                    match v {
+                        Kv::Str(url) if *k == "connectionURL" && url.starts_with(VIDEO_ACTION) => {
+                            links.insert(url.as_str());
+                        }
+                        _ => pending.push(v),
+                    }
+                }
+            }
+            Kv::Array(items) => pending.extend(items.iter()),
+            _ => {}
+        }
+    }
+    (0u64..).map(|n| format!("{VIDEO_ACTION}{n}:")).find(|prefix| !links.iter().any(|l| l.starts_with(prefix.as_str()))).unwrap_or_default()
+}
+
+/// Seconds a `.fig` file stores as a 32-bit float, to the millisecond (0.2 is read as 0.2).
+fn file_secs(v: &Kv) -> Option<f64> {
+    v.f64().filter(|s| s.is_finite()).map(|s| (s * 1000.0).round() / 1000.0)
+}
+
+/// Prepare the video triggers and actions in `msg` for the shared mapper, before the layers are
+/// mapped: it drops video actions (`UPDATE_MEDIA_RUNTIME`) and a media hit trigger's time. Each
+/// video action, wherever it is (a layer's interactions, an override row, a conditional's block),
+/// becomes an open-link action to an address under a prefix no link of the file uses
+/// ([`video_action_prefix`]), and the action as the REST file JSON writes it (`mediaAction`,
+/// `destinationId`, `amountToSkip`, `newTimestamp`) is returned under its number. A media hit trigger's `mediaHitTime` goes in its `transitionTimeout`, which the
+/// mapper copies as `timeout` (ms). [`restore_video_interactions`] then puts both back. The walk
+/// is iterative and leaves the blobs alone.
+pub(super) fn video_interactions(msg: &mut Kv) -> ParkedVideoActions {
+    fn field<'a, 's>(fields: &'a [(&'s str, Kv<'s>)], k: &str) -> Option<&'a Kv<'s>> {
+        fields.iter().find(|(key, _)| *key == k).map(|(_, v)| v)
+    }
+    let prefix = video_action_prefix(msg);
+    let mut actions = Vec::new();
+    let mut pending: Vec<&mut Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                let kind = |k: &str| field(fields, k).and_then(Kv::str);
+                let (video_action, media_hit) =
+                    (kind("connectionType") == Some("UPDATE_MEDIA_RUNTIME"), kind("interactionType") == Some("ON_MEDIA_HIT"));
+                if video_action {
+                    let mut a = serde_json::json!({"type": "UPDATE_MEDIA_RUNTIME"});
+                    if let Some(m) = field(fields, "mediaAction").and_then(Kv::str) {
+                        a["mediaAction"] = m.into();
+                    }
+                    if let Some(d) = field(fields, "transitionNodeID").and_then(origin) {
+                        a["destinationId"] = d.into();
+                    }
+                    if let Some(s) = field(fields, "mediaSkipByAmount").and_then(file_secs) {
+                        a["amountToSkip"] = s.into();
+                    }
+                    if let Some(s) = field(fields, "mediaSkipToTime").and_then(file_secs) {
+                        a["newTimestamp"] = s.into();
+                    }
+                    *fields = vec![("connectionType", Kv::Enum("URL")), ("connectionURL", Kv::Str(format!("{prefix}{}", actions.len())))];
+                    actions.push(a);
+                    continue;
+                }
+                if media_hit {
+                    // Without a time the trigger stays without one (the importer skips it).
+                    let hit = field(fields, "mediaHitTime").and_then(Kv::f64).filter(|t| t.is_finite());
+                    fields.retain(|(k, _)| *k != "transitionTimeout");
+                    if let Some(t) = hit {
+                        fields.push(("transitionTimeout", Kv::Float(t as f32)));
+                    }
+                }
+                pending.extend(fields.iter_mut().filter(|(k, _)| *k != "blobs").map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    ParkedVideoActions { prefix, actions }
+}
+
+/// Put the video actions and media hit times [`video_interactions`] parked back into the mapped
+/// `json`, as the REST file JSON writes them.
+pub(super) fn restore_video_interactions(json: &mut Value, parked: &ParkedVideoActions) {
+    let ParkedVideoActions { prefix, actions } = parked;
+    let mut pending: Vec<&mut Value> = vec![json];
+    while let Some(value) = pending.pop() {
+        let parked = (value.get("type").and_then(Value::as_str) == Some("URL"))
+            .then(|| value.get("url").and_then(Value::as_str)?.strip_prefix(prefix.as_str())?.parse::<usize>().ok())
+            .flatten()
+            .and_then(|i| actions.get(i));
+        if let Some(a) = parked {
+            *value = a.clone();
+            continue;
+        }
+        match value {
+            Value::Object(fields) => {
+                if fields.get("type").and_then(Value::as_str) == Some("ON_MEDIA_HIT")
+                    && let Some(ms) = fields.remove("timeout").and_then(|t| t.as_f64())
+                {
+                    fields.insert("mediaHitTime".into(), (ms / 1000.0).into());
+                }
+                pending.extend(fields.values_mut());
+            }
+            Value::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
 }
 
 /// The library key of each main the file holds (a component, or a component set's frame), on its
@@ -428,6 +560,154 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
             slot.insert(name, serde_json::json!({"type": "VARIABLE_ALIAS", "id": var}));
         }
     });
+}
+
+/// One of the format's positions (`fontVariantPosition`), by name.
+fn known_position(name: Option<&str>) -> Option<&'static str> {
+    match name? {
+        "NORMAL" => Some("NORMAL"),
+        "SUPER" => Some("SUPER"),
+        "SUB" => Some("SUB"),
+        _ => None,
+    }
+}
+
+/// Write a style's position as the `SUPS` / `SUBS` toggles the REST import reads it from, over
+/// whatever toggles the style had: `NORMAL` turns both off, so a run of a raised text that is
+/// back on the line stays there.
+fn put_position(style: &mut Value, position: &str) {
+    let (sups, subs) = match position {
+        "SUPER" => (1, 0),
+        "SUB" => (0, 1),
+        _ => (0, 0),
+    };
+    let Some(style) = style.as_object_mut() else { return };
+    let key = if !style.contains_key("opentypeFlags") && style.contains_key("openTypeFlags") { "openTypeFlags" } else { "opentypeFlags" };
+    let flags = style.entry(key).or_insert_with(|| serde_json::json!({}));
+    if !flags.is_object() {
+        *flags = serde_json::json!({});
+    }
+    if let Some(flags) = flags.as_object_mut() {
+        flags.insert("SUPS".into(), serde_json::json!(sups));
+        flags.insert("SUBS".into(), serde_json::json!(subs));
+    }
+}
+
+/// The field that carries each style's position through the second mapping in
+/// [`text_positions`]: one the shared mapper copies as it is, on the text and on each run.
+const POSITION_CARRIER: &str = "textCase";
+
+/// `msg` with every known `fontVariantPosition` in the carrier field, and the carrier's own values
+/// taken out (an unknown position is left out, as if missing). Walked with an explicit stack.
+fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
+    let mut out = msg.clone();
+    let mut pending = vec![&mut out];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
+                fields.retain(|(k, _)| *k != POSITION_CARRIER);
+                if let Some(p) = position {
+                    fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                }
+                pending.extend(fields.iter_mut().map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether any record of `msg` has a `fontVariantPosition`.
+fn has_positions(msg: &Kv) -> bool {
+    let mut pending = vec![msg];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                if fields.iter().any(|(k, _)| *k == "fontVariantPosition") {
+                    return true;
+                }
+                pending.extend(fields.iter().map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A mapped text's resolved positions: its base style's, and each run style's by `styleID`.
+type TextPositions = (Option<&'static str>, Vec<(String, &'static str)>);
+
+/// Set superscript and subscript on the mapped texts from the file's `fontVariantPosition`, on
+/// the base style and on each style-override row, so the characters each covers are raised or
+/// lowered. Which value a text or an expanded copy of it takes (the layer's, a linked style's, an
+/// instance's override rows, nested and restated levels, derived rows, text property values) is
+/// the shared mapper's own resolution: `msg` is mapped again with each position in a field the
+/// mapper copies as it is, and read back by layer id. Only a file that has positions pays for it.
+fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Value) {
+    if !has_positions(msg) {
+        return;
+    }
+    let carried = carried_positions(msg);
+    let mut probe = rest::to_rest(&carried, name, options).json;
+    let carrier = |style: Option<&Value>| known_position(style.and_then(|s| s.get(POSITION_CARRIER)).and_then(Value::as_str));
+    let mut by_id: std::collections::BTreeMap<String, TextPositions> = std::collections::BTreeMap::new();
+    each_mapped_layer(&mut probe, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+        let base = carrier(layer.get("style"));
+        let rows: Vec<_> = layer
+            .get("styleOverrideTable")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(sid, st)| Some((sid.clone(), carrier(Some(st))?)))
+            .collect();
+        if base.is_some() || !rows.is_empty() {
+            by_id.insert(id.to_string(), (base, rows));
+        }
+    });
+    // Saved text styles: each definition's sample layer holds the style's values.
+    let styles: std::collections::BTreeMap<String, &'static str> =
+        text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    for (id, sample) in text_style_samples(json) {
+        if let (Some(position), Some(object)) = (styles.get(&id), sample.as_object_mut()) {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), position);
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some((base, rows)) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id)) else { return };
+        let Some(object) = layer.as_object_mut() else { return };
+        if let Some(base) = base {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), base);
+        }
+        // Only the runs the text has: both mappings give a text the same table.
+        let Some(table) = object.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
+        for (style_id, position) in rows {
+            if let Some(style) = table.get_mut(style_id) {
+                put_position(style, position);
+            }
+        }
+    });
+}
+
+/// The saved text styles of the mapped file (`styleDefinitions`): each one's id and sample layer.
+fn text_style_samples(json: &mut Value) -> impl Iterator<Item = (String, &mut Value)> {
+    let definitions = json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten();
+    definitions.filter(|d| d.get("styleType").and_then(Value::as_str) == Some("TEXT")).filter_map(|d| {
+        let id = d.get("id").and_then(Value::as_str)?.to_string();
+        Some((id, d.get_mut("node")?))
+    })
 }
 
 /// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their

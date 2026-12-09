@@ -230,7 +230,7 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
         "variables": doc.variables.variables.len(),
         "images": doc.images.len(),
         "notes": notes,
-        "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers})).collect::<Vec<_>>(),
+        "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers, "shownIn": m.shown_in})).collect::<Vec<_>>(),
     });
     if as_json {
         outln!(io, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -265,7 +265,8 @@ pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
     }
     for m in &missing {
         let layers = if m.layers == 1 { "text layer" } else { "text layers" };
-        outln!(io, "missing font \"{}\": {} {layers} (drawn in a fallback font)", plain(&m.family), m.layers);
+        let shown_in = if m.shown_in.is_empty() { "a fallback font".to_string() } else { plain(&m.shown_in.join(", ")) };
+        outln!(io, "missing font \"{}\": {} {layers} (shown in {shown_in})", plain(&m.family), m.layers);
     }
     Ok(0)
 }
@@ -441,7 +442,7 @@ fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &fig
     Ok(())
 }
 
-pub fn convert(input: &str, out: &str, strict: bool, io: &mut Io) -> CliResult<i32> {
+pub fn convert(input: &str, out: &str, libraries: &[String], strict: bool, io: &mut Io) -> CliResult<i32> {
     let (loaded, _) = figcraft_engine::cmd::file::load_path(input, None).map_err(|e| CliError::Failed(format!("can't open {input}: {e}")))?;
     refuse_dropping_images(input, out, loaded.images_past_budget)?;
     if ext(input) == "penpot" {
@@ -449,7 +450,7 @@ pub fn convert(input: &str, out: &str, strict: bool, io: &mut Io) -> CliResult<i
             errln!(io, "note: {note}");
         }
     }
-    let doc = loaded.doc;
+    let doc = if libraries.is_empty() { loaded.doc } else { link_to_libraries(loaded.doc, libraries, out, strict, io)? };
     let page = doc
         .current_page
         .filter(|p| doc.pages.contains(p))
@@ -458,6 +459,36 @@ pub fn convert(input: &str, out: &str, strict: bool, io: &mut Io) -> CliResult<i
     write_doc(&doc, page, out, strict, io)?;
     outln!(io, "{out}");
     Ok(0)
+}
+
+/// `convert --library`: enable each library as `library.add {path}` does, then link the frames a
+/// REST import left for instances of their components (`library.relink`), reporting how many were
+/// linked and how many stay frames. A library that can't be read is a usage error, and with
+/// `strict` a frame left unlinked fails the conversion; either way nothing is written.
+fn link_to_libraries(doc: Document, libraries: &[String], out: &str, strict: bool, io: &mut Io) -> CliResult<Document> {
+    let mut s = Session::with_document(doc);
+    let mut ids = Vec::new();
+    for path in libraries {
+        // A library file, not a server link: a conversion contacts no server.
+        if ext(path) != "figcraft" {
+            return Err(CliError::Usage(format!("--library {path}: a library is a .figcraft file")));
+        }
+        let added = s.execute("library.add", &json!({"path": path})).map_err(|e| CliError::Usage(format!("--library {path}: {e}")))?;
+        ids.push(added["id"].clone());
+    }
+    let (mut linked, mut unlinked) = (0, 0);
+    for id in ids {
+        let r = s.execute("library.relink", &json!({"library": id})).map_err(|e| CliError::Failed(e.to_string()))?;
+        linked += r["linked"].as_u64().unwrap_or(0);
+        unlinked = r["unlinked"].as_u64().unwrap_or(0);
+    }
+    errln!(io, "library: linked {linked} frame(s), {unlinked} unlinked");
+    if strict && unlinked > 0 {
+        return Err(CliError::Failed(format!(
+            "{out} wasn't written (--strict): {unlinked} frame(s) standing in for library instances stayed unlinked (no --library has their component)"
+        )));
+    }
+    Ok(s.doc().map_err(|e| CliError::Failed(e.to_string()))?.clone())
 }
 
 pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>, io: &mut Io) -> CliResult<i32> {

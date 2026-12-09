@@ -142,8 +142,10 @@ impl Directory {
                 Ok((entry, bundle)) => PluginReply::Bundle { entry, bundle },
                 Err(e) => failed(e),
             },
-            PluginReq::Publish { .. } | PluginReq::Unpublish { .. } if !publisher => needs_key(),
-            PluginReq::Publish { bundle } => self.publish(&bundle).map_or_else(failed, PluginReply::Published),
+            PluginReq::Publish { .. } | PluginReq::PublishWithHosts { .. } | PluginReq::Unpublish { .. } if !publisher => needs_key(),
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
+                self.publish(&bundle).map_or_else(failed, PluginReply::Published)
+            }
             PluginReq::Unpublish { id, version } => self.unpublish(&id, version.as_deref()).map_or_else(failed, PluginReply::Removed),
         }
     }
@@ -170,7 +172,7 @@ impl Directory {
         // A listing stays well within a message.
         let mut size = 0;
         out.retain(|e| {
-            size += 256 + e.name.len() + e.description.len() + e.author.len() + e.commands.iter().map(|c| c.len() + 8).sum::<usize>();
+            size += 256 + e.name.len() + e.description.len() + e.author.len() + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>();
             size <= MAX_LISTING
         });
         out
@@ -219,6 +221,11 @@ impl Directory {
         }
         let bundle = Bundle::decode(bytes, usize::try_from(max).unwrap_or(usize::MAX))?;
         let m = bundle.check()?;
+        // An entry can't show the team libraries a plugin may enable, so the app couldn't ask
+        // before installing one: such plugins are imported from their manifest instead.
+        if !m.permissions.team_libraries.is_empty() {
+            return Err("it asks for team libraries, which a plugin directory can't show yet: import it from its manifest instead".into());
+        }
         if let Some(latest) = self.entries.iter().filter(|e| e.id == m.id).min_by(|a, b| by_version(a, b))
             && compare_versions(&m.version, &latest.version) != Some(Ordering::Greater)
         {
@@ -249,6 +256,7 @@ impl Directory {
             sha256: sha.clone(),
             published: now(),
             versions: Vec::new(),
+            hosts: m.permissions.network.as_ref().map(|n| n.allowed_domains.clone()).unwrap_or_default(),
         };
         fs::create_dir_all(&self.dir).map_err(|e| format!("couldn't keep the plugin: {e}"))?;
         let file = self.file(&sha);

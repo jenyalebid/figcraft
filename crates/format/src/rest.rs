@@ -48,6 +48,8 @@ mod text;
 #[cfg(test)]
 mod text_position_tests;
 mod variables;
+#[cfg(test)]
+mod video_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -507,6 +509,12 @@ impl<'a> Ctx<'a> {
         if let Some(n) = self.doc.node_mut(page).filter(|_| !modes.is_empty()) {
             n.var_modes = modes;
         }
+        // The ruler guides only the `.fig` mapping hands over.
+        if self.fig_sources.is_some()
+            && let Some(n) = self.doc.node_mut(page)
+        {
+            n.guides = crate::fig::layer_guides(c);
+        }
         if let Some(bg) = c.get("backgroundColor").and_then(props::color)
             && let Some(NodeKind::Page { background, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
         {
@@ -583,6 +591,9 @@ impl<'a> Ctx<'a> {
         }
         n.transform = local(space.world, world);
         self.common(&mut n, j, parent_mode);
+        if self.fig_sources.is_some() {
+            n.guides = crate::fig::layer_guides(j);
+        }
         let (container, follows, mode) = (n.kind.is_container(), n.kind.bounds_follow_children(), n.layout.as_ref().map(|l| l.mode));
         if self.doc.insert(n, parent, None).is_err() {
             return;
@@ -829,7 +840,7 @@ impl<'a> Ctx<'a> {
                 text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
             Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
-            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode),
+            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode { folded: false, kept_hidden: Default::default() }),
             _ => None,
         };
         match item {
@@ -1247,7 +1258,7 @@ impl<'a> Ctx<'a> {
         }
         self.rename_props();
         for (id, j) in std::mem::take(&mut self.protos) {
-            let list = self.interactions(j);
+            let list = self.interactions(id, j);
             if let Some(n) = self.doc.node_mut(id) {
                 n.interactions = list;
             }
