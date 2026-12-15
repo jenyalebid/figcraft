@@ -36,7 +36,7 @@ pub(crate) fn board() -> Ui {
 
 /// The board toolbar pill on screen.
 fn pill(u: &Ui) -> Rect {
-    crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app))
+    crate::toolbar::bar_rect(&u.app, &u.ctx)
 }
 
 /// The left edge of board toolbar group `i` (button 32 wide, a 16-wide caret 2 after it on the
@@ -64,8 +64,21 @@ fn bar_shown(ctx: &egui::Context) -> bool {
 }
 
 /// The bar over the selection, when it shows.
-fn bar(u: &Ui) -> Option<Rect> {
+pub(crate) fn bar(u: &Ui) -> Option<Rect> {
     bar_shown(&u.ctx).then(|| u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_bar")))).flatten()
+}
+
+/// The control in the pill at the board's top right whose name starts with `name` (the toolbar
+/// at the bottom has a Design panel button too). AccessKit must be on.
+fn top_pill_control(u: &mut Ui, name: &str) -> Rect {
+    let top = f64::from(u.app.canvas.rect.min.y + 60.0);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let (_, b) = nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .find(|(label, b)| label.starts_with(name) && b.y1 < top)
+        .unwrap_or_else(|| panic!("no {name:?} in the top-right pill"));
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
 }
 
 #[test]
@@ -143,6 +156,69 @@ fn a_boards_design_panel_opens_when_asked_for_and_prototyping_is_not_offered() {
     assert!(u.app.ui.board_panel, "view.design on a design file doesn't toggle the board's panel");
 }
 
+/// In a narrow window the top-right pill's Design panel button opens the panel the way a narrow
+/// window shows it, in place of the canvas.
+#[test]
+fn a_narrow_windows_board_opens_its_panel_from_the_top_right_pill() {
+    let mut u = board();
+    u.screen = egui::vec2(600.0, 900.0);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(u.app.ui.narrow && u.app.ui.right_panel_rect.is_none(), "a narrow window, no panel");
+    let design = top_pill_control(&mut u, "Design panel").center();
+    click(&mut u, design);
+    assert!(u.app.ui.right_panel_rect.is_some(), "the Design panel opens");
+}
+
+/// With the interface minimized and nothing selected, the top-right pill's Design panel button
+/// opens the panel, whether it was asked for before or not.
+#[test]
+fn a_minimized_boards_top_right_pill_opens_its_panel() {
+    for asked in [false, true] {
+        let mut u = board();
+        u.ctx.enable_accesskit();
+        u.app.ui.board_panel = asked;
+        u.app.run("view.minimize", json!({"on": true}));
+        u.frame(vec![]);
+        assert!(u.app.ui.right_panel_rect.is_none(), "asked for {asked}: minimized, no panel");
+        let design = top_pill_control(&mut u, "Design panel").center();
+        click(&mut u, design);
+        assert!(u.app.ui.right_panel_rect.is_some(), "asked for {asked}: the Design panel opens");
+    }
+}
+
+#[test]
+fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
+    let mut u = board();
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let shares = |shapes: &[egui::Shape]| crate::live_tests::texts(shapes).iter().filter(|(t, ..)| t == "Share").count();
+    assert_eq!(shares(&shapes), 1, "Share shows once, without the panel");
+    let at = text_center(&shapes, "Share");
+    assert!(at.y < 80.0 && at.x > u.app.canvas.rect.center().x, "it sits at the board's top right ({at:?})");
+    click(&mut u, at);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Share this file"), "its popover opens");
+    // With the panel shown, Share is the panel's, once.
+    u.app.run("view.design", json!({}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 1, "the panel's Share only");
+    assert!(text_center(&shapes, "Share").x > u.app.canvas.rect.max.x, "in the panel, beside the canvas");
+    // Minimized with nothing selected, the interface hides the panel again: Share is the pill's.
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(u.app.ui.right_panel_rect.is_none(), "minimized: no panel");
+    assert_eq!(shares(&shapes), 1, "Share shows in the pill again");
+    assert!(text_center(&shapes, "Share").x < u.app.canvas.rect.max.x, "on the canvas");
+    // Hidden (the panel still asked for), the interface shows nothing of it, in the pill neither.
+    u.app.run("view.minimize", json!({"on": false}));
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 0, "hidden: no Share");
+}
+
 #[test]
 fn the_selection_bar_recolours_reshapes_and_restyles() {
     let mut u = board();
@@ -216,6 +292,21 @@ fn a_board_you_only_view_offers_no_bar() {
     h.frames(2);
     assert!(h.app.session.active_read_only().is_some());
     assert!(!bar_shown(&h.ctx), "view only: nothing to edit");
+}
+
+/// With an agent at work and no one else in the session, the top-right pill makes room for the
+/// agent's avatar: the people menu's chevron ends before the Design panel's button.
+#[test]
+fn the_top_right_pill_makes_room_for_an_agent_at_work() {
+    let mut u = board();
+    u.app.session.execute_as(Some("Helper"), "board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let agent = top_pill_control(&mut u, "Helper (agent)");
+    let chevron = top_pill_control(&mut u, "People in this file");
+    let design = top_pill_control(&mut u, "Design panel");
+    assert!(agent.max.x <= chevron.min.x, "the agent's avatar, then the chevron ({agent:?}, {chevron:?})");
+    assert!(chevron.max.x <= design.min.x, "the chevron ends before the Design panel's button ({chevron:?}, {design:?})");
 }
 
 #[test]
@@ -588,10 +679,37 @@ pub(crate) fn select(u: &mut Ui, ids: &[NodeId]) {
 }
 
 #[test]
+fn the_shapes_flyout_ends_in_more_shapes_that_opens_its_panel() {
+    let mut u = board();
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.left_tab, crate::LeftTab::Shapes);
+    assert!(!u.app.ui.left_collapsed, "the panel shows");
+    assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
+    assert_eq!(u.app.session.tool.tool, ToolId::Move, "no tool was picked");
+}
+
+/// With the interface minimized, the toolbar's More shapes still opens a panel that shows.
+#[test]
+fn more_shapes_from_the_minimized_toolbar_shows_its_panel() {
+    let mut u = board();
+    u.ctx.enable_accesskit();
+    u.app.run("view.minimize", serde_json::json!({"on": true}));
+    u.frame(vec![]);
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_none(), "minimized, no panel shows");
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert!(!u.app.session.ds().unwrap().view.ui_minimized, "the sidebars show again");
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_some(), "the panel shows");
+}
+
+#[test]
 fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     let mut u = board();
-    let cells = BoardShape::ALL.len() + 1;
-    pick_option(&mut u, 3, cells - 1, cells);
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 2, cells);
     assert_eq!(u.app.session.tool.tool, ToolId::MindMap);
     assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
     let at = u.app.canvas.rect.center();
