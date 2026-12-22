@@ -1,6 +1,6 @@
 //! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
-//! them, then the slashes in their names; local components hidden from publishing share a single
-//! Hidden folder across pages), searched by name or description,
+//! them, then the slashes in their names; a folder folds away with its subfolders; local components
+//! hidden from publishing share a single Hidden folder across pages), searched by name or description,
 //! clicked to place (for sets, preview a variant and confirm) or dragged onto the canvas to drop
 //! an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
@@ -36,6 +36,8 @@ use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
+/// How far a subfolder's heading sits in from its folder's.
+const FOLDER_INDENT: f32 = 12.0;
 /// Re-check thumbnails at most this often (seconds) while the document changes.
 const THUMB_REFRESH: f64 = 0.4;
 /// Thumbnails kept (those out of view go first beyond this).
@@ -91,38 +93,90 @@ struct Tile {
 }
 
 impl Tile {
-    /// Asset `id` of `doc` with its folder (the folders joined), when search `q` finds it in its
+    /// Asset `id` of `doc` with its folders (outermost first), when search `q` finds it in its
     /// name or its description.
-    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(String, Self)> {
+    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(Vec<String>, Self)> {
         let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
         if !matches(name, q) && !matches(&description, q) {
             return None;
         }
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        Some((folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
+        Some((folders, Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
     }
 }
 
-/// Tiles under one folder heading (an empty name: no heading).
+/// The tiles filed directly in one folder (an empty path: at the top, under no heading).
 #[derive(Clone)]
 struct Folder {
-    /// Remembers whether the folder is folded away.
-    key: String,
-    name: String,
+    /// The folder and the folders holding it, outermost first.
+    path: Vec<String>,
+    /// Per level of `path`, the key that remembers whether that folder is folded away.
+    keys: Vec<Id>,
     tiles: Vec<Tile>,
 }
 
-/// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`.
-fn foldered(src: &str, mut tiles: Vec<(String, Tile)>) -> Vec<Folder> {
+/// `tiles` (with their folders) sorted and gathered by folder, for the source keyed `src`; a
+/// folder's subfolders follow it.
+fn foldered(src: &Source, mut tiles: Vec<(Vec<String>, Tile)>) -> Vec<Folder> {
     tiles.sort_by(|(fa, a), (fb, b)| {
-        fa.to_lowercase().cmp(&fb.to_lowercase()).then(a.label.to_lowercase().cmp(&b.label.to_lowercase())).then(a.id.cmp(&b.id))
+        let folders = fa.iter().zip(fb).find(|(x, y)| x != y);
+        folders
+            .map_or_else(|| fa.len().cmp(&fb.len()), |(x, y)| x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)))
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
     });
     let mut out: Vec<Folder> = Vec::new();
-    for (folder, t) in tiles {
+    for (path, t) in tiles {
         match out.last_mut() {
-            Some(f) if f.name == folder => f.tiles.push(t),
-            _ => out.push(Folder { key: format!("{src}/{folder}"), name: folder, tiles: vec![t] }),
+            Some(f) if f.path == path => f.tiles.push(t),
+            _ => {
+                let mut key = Id::unique(src);
+                let keys = path
+                    .iter()
+                    .map(|name| {
+                        key = key.with(name);
+                        key
+                    })
+                    .collect();
+                out.push(Folder { path, keys, tiles: vec![t] });
+            }
+        }
+    }
+    out
+}
+
+/// A row of the folder tree as drawn.
+enum Row<'a> {
+    /// A folder's heading, `depth` folders deep.
+    Heading {
+        key: Id,
+        name: &'a str,
+        depth: usize,
+        open: bool,
+    },
+    Tiles(&'a [Tile]),
+}
+
+/// The rows `list` shows as a tree, one level at a time: each folder's heading once, and what
+/// is inside a folder only while it and every folder holding it are `open`.
+fn tree_rows(list: &[Folder], open: impl Fn(Id) -> bool) -> Vec<Row<'_>> {
+    let mut out = Vec::new();
+    let mut prev: &[Id] = &[];
+    for f in list {
+        // The levels the previous folder shares already have their headings.
+        let shared = prev.iter().zip(&f.keys).take_while(|(a, b)| a == b).count();
+        prev = &f.keys;
+        let mut shown = true;
+        for (depth, (name, &key)) in f.path.iter().zip(&f.keys).enumerate() {
+            let o = open(key);
+            if shown && depth >= shared {
+                out.push(Row::Heading { key, name, depth, open: o });
+            }
+            shown &= o;
+        }
+        if shown {
+            out.push(Row::Tiles(&f.tiles));
         }
     }
     out
@@ -195,7 +249,7 @@ enum Act {
     Place(Source, NodeId),
     Drag(AssetDrag),
     Style(Source, String),
-    Toggle(String),
+    Toggle(Id),
     /// Hide the local component when publishing, or show it again.
     Hide(NodeId, bool),
     /// Open a component's documentation link.
@@ -321,11 +375,11 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
                 visible.push((folder, tile));
             }
         }
-        let mut local = foldered("", visible);
+        let mut local = foldered(&Source::Local, visible);
         if !hidden.is_empty() {
             hidden.sort_by_cached_key(|tile| (tile.label.to_lowercase(), tile.id));
             // Translated when drawn: the cached listing outlives a change of interface language.
-            local.push(Folder { key: HIDDEN_FOLDER.into(), name: "Hidden".into(), tiles: hidden });
+            local.push(Folder { path: vec!["Hidden".into()], keys: vec![Id::unique(HIDDEN_FOLDER)], tiles: hidden });
         }
         (local, library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect())
     } else {
@@ -346,7 +400,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, k
                 let m = &lib.manifest;
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
-                    &l.id,
+                    &Source::Library(l.id.clone()),
                     m.components.iter().filter(|a| a.published).filter_map(|a| Tile::found(&lib.doc, a.id, &a.name, a.set, q)).collect(),
                 );
                 sec.styles =
@@ -569,14 +623,18 @@ fn start_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     }
 }
 
-/// A library's (or, with `folder`, a folder's) title row with its open/closed chevron; returns
-/// whether it was clicked.
-fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, folder: bool) -> bool {
+/// A library's (or, with the `depth` of a folder, that folder's) title row with its open/closed
+/// chevron; returns whether it was clicked.
+fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, depth: Option<usize>) -> bool {
     let t = Tokens::get(ui.ctx());
+    let folder = depth.is_some();
     let (hr, resp) = ui.allocate_exact_size(vec2(w, if folder { 26.0 } else { 32.0 }), Sense::click());
-    // At the row's start: its right end when mirrored, with a closed chevron pointing left.
+    // At the row's start (its right end when mirrored, with a closed chevron pointing left),
+    // a subfolder in from the folder holding it.
     let rtl = rtl(ui);
-    let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + 5.0, hr.center().y), vec2(12.0, 12.0));
+    // Leave at least half the padded row for the disclosure control and the name.
+    let indent = (depth.unwrap_or(0) as f32 * FOLDER_INDENT).min((w - 2.0 * PAD).max(0.0) / 2.0);
+    let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + indent + 5.0, hr.center().y), vec2(12.0, 12.0));
     let name_x = chevron.max.x + 6.0;
     let chevron = flip_rect(rtl, hr, chevron);
     icons::paint(ui.painter(), chevron, crate::widgets::disclosure_icon(open, rtl), t.icon_secondary);
@@ -601,23 +659,22 @@ fn folders(
     src: &Source,
     list: &[Folder],
     searching: bool,
-    collapsed: &HashSet<String>,
+    collapsed: &HashSet<Id>,
     thumbs: &Thumbs,
     wanted: &mut Vec<(Source, NodeId)>,
     act: &mut Option<Act>,
 ) {
-    for f in list {
-        if !f.name.is_empty() {
-            let open = searching || !collapsed.contains(&f.key);
-            let name = if f.key == HIDDEN_FOLDER { tr("Hidden") } else { f.name.as_str() };
-            if fold_title(ui, w, name, open, true) {
-                *act = Some(Act::Toggle(f.key.clone()));
+    let hidden = Id::unique(HIDDEN_FOLDER);
+    for row in tree_rows(list, |k| searching || !collapsed.contains(&k)) {
+        match row {
+            Row::Heading { key, name, depth, open } => {
+                let name = if key == hidden { tr("Hidden") } else { name };
+                if fold_title(ui, w, name, open, Some(depth)) {
+                    *act = Some(Act::Toggle(key));
+                }
             }
-            if !open {
-                continue;
-            }
+            Row::Tiles(list) => tiles(ui, w, src, list, thumbs, wanted, act),
         }
-        tiles(ui, w, src, &f.tiles, thumbs, wanted, act);
     }
 }
 
@@ -1038,7 +1095,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     invalidate_thumbs(ui, &mut thumbs, &sources);
     let mut wanted = Vec::new();
     let collapsed_id = Id::unique("asset_collapsed_libraries");
-    let collapsed: HashSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
+    let collapsed: HashSet<Id> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
     let mut act = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if local {
@@ -1070,9 +1127,11 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 builtin_titled = true;
                 title(ui, w, tr("Built-in libraries"));
             }
-            let open = !q.is_empty() || !collapsed.contains(&sec.id);
-            if fold_title(ui, w, &sec.name, open, false) {
-                act = Some(Act::Toggle(sec.id.clone()));
+            let src = Source::Library(sec.id.clone());
+            let key = Id::unique(&src);
+            let open = !q.is_empty() || !collapsed.contains(&key);
+            if fold_title(ui, w, &sec.name, open, None) {
+                act = Some(Act::Toggle(key));
             }
             if !open {
                 continue;
@@ -1088,7 +1147,6 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             if !q.is_empty() && sec.tiles.is_empty() && sec.styles.is_empty() {
                 hint(ui, tr("No matching assets"));
             }
-            let src = Source::Library(sec.id.clone());
             folders(ui, w, &src, &sec.tiles, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
             style_rows(ui, w, &src, &sec.styles, &mut act);
         }
@@ -1623,8 +1681,10 @@ fn with_inserted(used: String, n: u64) -> String {
 fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
     let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
     for (i, a) in v[kind].as_array().into_iter().flatten().take(rows).enumerate() {
-        let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
-        let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
+        let counts = match (a["layers"].as_u64(), a["files"].as_u64()) {
+            (Some(n), Some(f)) => trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]),
+            _ => tr("Usage unavailable").to_owned(),
+        };
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
         let name = match (a["name"].as_str(), a["collection"].as_str()) {
             (Some(mode), Some(collection)) if kind == "modes" => trf("{collection} · {mode}", &[("collection", &collection), ("mode", &mode)]),
@@ -1678,21 +1738,24 @@ pub(crate) fn period_totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
 }
 
 /// Which list Show usage shows: `components`, `styles`, `variables` or `modes` (a choice kept with
-/// the answer's `id`), `None` for nothing to list. A server from before style and variable reports
-/// shows just components, and says so.
+/// the answer's `id`). Without asset reporting, offer the kinds with an inventory.
 fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
     const KINDS: [(&str, &str); 4] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables"), ("modes", "Variable modes")];
-    if v["assetsKnown"].as_bool() != Some(true) {
+    let known = v["assetsKnown"].as_bool() == Some(true);
+    let available = |kind: &str| known || kind == "components" || (kind != "modes" && v[kind].as_array().is_some_and(|rows| !rows.is_empty()));
+    if !known {
         hint(ui, tr("This server doesn't count styles and variables"));
-        return Some(KINDS[0].0);
+        if !KINDS[1..].iter().any(|k| available(k.0)) {
+            return Some(KINDS[0].0);
+        }
     }
     let id = id.with("kind");
-    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).filter(|&i| KINDS.get(i).is_some_and(|k| available(k.0))).unwrap_or(0);
     start_row(ui, |ui| {
         let chosen = KINDS.get(at).map_or("", |k| tr(k.1));
         let resp = crate::widgets::dropdown(ui, chosen, w - PAD * 2.0, None);
         crate::right::menu_popup(&resp).width(w - PAD * 2.0).show(|ui| {
-            for (i, k) in KINDS.iter().enumerate() {
+            for (i, k) in KINDS.iter().enumerate().filter(|(_, k)| available(k.0)) {
                 if crate::right::menu_item(ui, tr(k.1), "") {
                     at = i;
                     ui.close();
@@ -1713,6 +1776,18 @@ fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
     crate::bidi::paint_name_from(ui.painter(), pos2(x, r.min.y + 10.0), rtl, name, regular(11.0), t.text, w - PAD * 2.0);
     let counts = crate::widgets::elide_font(ui, counts, w - PAD * 2.0, regular(10.0));
     ui.painter().text(pos2(x, r.min.y + 25.0), start_align(rtl), counts, regular(10.0), t.text_secondary);
+}
+
+/// Choose an enabled replacement for a listed or missing source.
+fn swap_menu(anchor: &egui::Response, doc: &Document, from: &str, swap: &mut Option<(String, String)>) {
+    crate::right::menu_popup(anchor).show(|ui| {
+        for other in doc.libraries.enabled.iter().filter(|o| o.id != from) {
+            if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
+                *swap = Some((from.to_owned(), other.id.clone()));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Compare libraries: the components inserted from two of this file's team libraries week by week
@@ -1784,15 +1859,27 @@ pub(crate) fn compare_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Doc
     if two && (ask || period.is_some()) {
         request_comparison(app, ui.ctx(), document, result_id, sources.map(|(id, path)| (id.clone(), path.clone())), period.unwrap_or(days), now);
     }
-    match shown {
-        Some(pair) => compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str())),
-        None => ui.add_space(8.0),
+    if let Some(pair) = shown {
+        // Keep the same region while this result stays on screen. Returning to a cached
+        // result after its region disappeared must not announce it a second time.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first = *pair.first_shown.get_or_init(|| frame);
+        let ready_id = result_id.with(("ready", first));
+        let ready = (first == frame || ui.ctx().read_response(ready_id).is_some())
+            .then(|| ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), ready_id, Sense::hover()));
+        let outcome = compare_answer(ui, w, result_id, &pair.answers, pair.end, picks.map(|i| labels[i].as_str()));
+        if let Some(ready) = ready {
+            crate::a11y::announce(&ready, &outcome);
+        }
+    } else {
+        ui.add_space(8.0);
     }
 }
 
 struct Comparison {
     answers: [Value; 2],
     end: u64,
+    first_shown: OnceLock<u64>,
 }
 
 fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, result_id: Id, sources: [(String, String); 2], days: u64, end: u64) {
@@ -1809,7 +1896,7 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
         app.session.active = index;
         let both: crate::Done = Box::new(move |app, ctx, b| {
             if source(app).is_some() {
-                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end })));
+                ctx.data_mut(|d| d.insert_temp(result_id, Arc::new(Comparison { answers: [a, b], end, first_shown: OnceLock::new() })));
             }
         });
         app.run_background(ctx, USAGE, json!({"library": second, "days": days}), both);
@@ -1820,17 +1907,19 @@ fn request_comparison(app: &mut FigApp, ctx: &egui::Context, document: u64, resu
 
 /// Compare libraries' answer: each library's insertions in the period, then a row a week, the
 /// latest first, with each library's count in its own column (the choice of all rows kept with `id`).
-pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) {
-    let mut counted = true;
+/// Returns the outcome to announce when the replies arrive.
+pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end: u64, names: [&str; 2]) -> String {
+    let mut unavailable = Vec::new();
     for (v, name) in pair.iter().zip(names) {
         if v["actionsKnown"].as_bool() != Some(true) {
-            hint(ui, &trf("{name}: this server doesn't count insertions", &[("name", &name)]));
-            counted = false;
+            let message = trf("{name}: this server doesn't count insertions", &[("name", &name)]);
+            hint(ui, &message);
+            unavailable.push(message);
         }
     }
-    if !counted {
+    if !unavailable.is_empty() {
         ui.add_space(8.0);
-        return;
+        return unavailable.join("\n");
     }
     let days = pair[0]["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
@@ -1839,8 +1928,9 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     let shared = compared_weeks(&pair[0], &pair[1]);
     let weeks = &shared[..shared.partition_point(|(week, _, _)| *week <= end)];
     if weeks.is_empty() {
-        hint(ui, tr("No shared weeks to compare"));
-        return;
+        let message = tr("No shared weeks to compare");
+        hint(ui, message);
+        return message.to_owned();
     }
     if weeks.len() < shared.len() || pair[0]["periodWeeks"] != pair[1]["periodWeeks"] {
         hint(ui, tr("Totals include only weeks covered by both libraries"));
@@ -1848,7 +1938,14 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     for (total, name) in [weeks.iter().map(|w| w.1).sum(), weeks.iter().map(|w| w.2).sum()].into_iter().zip(names) {
         hint(ui, &trf("{name}: {counts}", &[("name", &name), ("counts", &inserted_n(total))]));
     }
-    compare_row(ui, w, [tr("Week of"), names[0], names[1]], true);
+    let fit = |name: &str| crate::widgets::elide_font(ui, name, compare_col(w) - 6.0, semibold(10.0));
+    let heads = column_names(names, fit);
+    let cut = heads.iter().zip(names).any(|(head, name)| fit(head) != name);
+    let mut head = compare_row(ui, w, [tr("Week of"), &heads[0], &heads[1]], true);
+    if cut {
+        head = head.on_hover_text(format!("{}\n{}", names[0], names[1]));
+    }
+    crate::a11y::label(&head, &[tr("Week of"), names[0], names[1]].join(" · "));
     let all_id = id.with("all");
     let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
     for (start, a, b) in weeks.iter().rev().take(if all { usize::MAX } else { USAGE_ROWS }) {
@@ -1862,6 +1959,7 @@ pub(crate) fn compare_answer(ui: &mut Ui, w: f32, id: Id, pair: &[Value; 2], end
     }
     show_all(ui, all_id, all, weeks.len());
     ui.add_space(8.0);
+    tr("Comparison ready").to_owned()
 }
 
 /// Only compare weeks covered by both responses. Older responses establish coverage
@@ -1874,20 +1972,43 @@ pub(crate) fn compared_weeks(a: &Value, b: &Value) -> Vec<(u64, u64, u64)> {
     counts(a).into_iter().filter_map(|(date, left)| Some((date, left, *right.get(&date)?))).collect()
 }
 
+/// The two library columns' headings: their names, unless both would show the same once cut to
+/// fit (`fit`); then each from the word where they start to differ ("…v2", "…v3"), or from the
+/// character when that word is too long to show it, the full names a hover away.
+pub(crate) fn column_names(names: [&str; 2], fit: impl Fn(&str) -> String) -> [String; 2] {
+    let distinct = |heads: &[String; 2]| fit(&heads[0]) != fit(&heads[1]);
+    let whole = names.map(str::to_owned);
+    if distinct(&whole) {
+        return whole;
+    }
+    // The names agree up to here, so it is a character boundary in both.
+    let differ = names[0].char_indices().zip(names[1].chars()).find(|((_, a), b)| a != b).map_or(names[0].len().min(names[1].len()), |((i, _), _)| i);
+    let from = |at: usize| {
+        names.map(|name| match &name[at..] {
+            rest if at > 0 && !rest.is_empty() => format!("…{rest}"),
+            _ => name.to_owned(),
+        })
+    };
+    let by_word = from(names[0][..differ].trim_end_matches(|c: char| !c.is_whitespace()).len());
+    if distinct(&by_word) { by_word } else { from(differ) }
+}
+
+/// The width of a Compare libraries column in a row `w` wide.
+fn compare_col(w: f32) -> f32 {
+    (w - PAD * 2.0) / 3.0
+}
+
 /// A Compare libraries row: three columns, the week and each library's count (`head`: their titles).
 fn compare_row(ui: &mut Ui, w: f32, cells: [&str; 3], head: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
     let rtl = rtl(ui);
-    let col = (w - PAD * 2.0) / 3.0;
+    let col = compare_col(w);
     let (font, color) = if head { (semibold(10.0), t.text_secondary) } else { (regular(10.0), t.text) };
     for (i, cell) in cells.iter().enumerate() {
         let x = flip_x(rtl, r, r.min.x + PAD + col * i as f32);
         let shown = crate::widgets::elide_font(ui, cell, col - 6.0, font.clone());
         ui.painter().text(pos2(x, r.center().y), start_align(rtl), shown, font.clone(), color);
-    }
-    if head {
-        crate::a11y::label(&resp, &cells.join(" · "));
     }
     resp
 }
@@ -1958,13 +2079,21 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
                 ui.painter().rect_filled(sw, CornerRadius::same(5), t.hover);
             }
             icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(sw), Icon::Swap, t.icon);
-            crate::right::menu_popup(&sr).show(|ui| {
-                for other in doc.libraries.enabled.iter().filter(|o| o.id != l.id) {
-                    if crate::right::menu_item(ui, &trf("Swap to {name}", &[("name", &other.name)]), "") {
-                        swap = Some((l.id.clone(), other.id.clone()));
-                        ui.close();
-                    }
-                }
+            swap_menu(&sr, doc, &l.id, &mut swap);
+        }
+    }
+    let mut missing = figcraft_engine::library_swap::missing_libraries(doc).peekable();
+    if missing.peek().is_some() {
+        title(ui, w, tr("Missing libraries"));
+    }
+    for (id, assets) in missing {
+        hint(ui, id);
+        let labels: Vec<_> = assets.iter().map(|a| trf("{kind} {name}", &[("kind", &tr(a.kind)), ("name", &a.name)])).collect();
+        hint(ui, &labels.join(", "));
+        if !doc.libraries.enabled.is_empty() {
+            ui.push_id(id, |ui| {
+                let anchor = start_row(ui, |ui| crate::widgets::button(ui, tr("Swap library"), false, true));
+                swap_menu(&anchor, doc, id, &mut swap);
             });
         }
     }
@@ -2210,6 +2339,23 @@ mod tests {
         component(&mut s, "Controls/Button", "");
         let mut u = assets(s);
         assert!(tree(&mut u).iter().any(|n| n.role() == Role::Button && n.label() == Some("Button (Controls/Button)")));
+    }
+
+    /// A nested folder's heading is a named disclosure whose expanded state follows a click.
+    #[test]
+    fn a_nested_folder_heading_reports_its_fold_state() {
+        let mut s = Session::new();
+        component(&mut s, "Icons/Small/Arrow", "");
+        let mut u = assets(s);
+        // The folder headings: the disclosures that expand or collapse.
+        let heading = |u: &mut Ui, name: &str| tree(u).into_iter().find(|n| n.label() == Some(name) && n.is_expanded().is_some());
+        let expanded = |u: &mut Ui, name: &str| heading(u, name).and_then(|n| n.is_expanded());
+        assert_eq!((expanded(&mut u, "Icons"), expanded(&mut u, "Small")), (Some(true), Some(true)));
+        let icons = heading(&mut u, "Icons").unwrap();
+        click(&mut u, centre(&icons));
+        u.frame(vec![]);
+        assert_eq!(expanded(&mut u, "Icons"), Some(false));
+        assert_eq!(expanded(&mut u, "Small"), None, "a folded folder's subfolders leave the tree");
     }
 
     /// While the preview is open, F6 can't take the keyboard to the canvas and Delete can't remove
@@ -2714,6 +2860,50 @@ mod tests {
     }
 
     #[test]
+    fn missing_library_can_swap_to_the_only_enabled_library() {
+        use crate::export_preview_tests::{click, labelled};
+
+        let dir = std::env::temp_dir().join(format!("figcraft-assets-recovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        for title in ["Original", "Replacement"] {
+            let path = dir.join(format!("{title}.figcraft"));
+            let mut kit = Session::new();
+            ok(&mut kit, "file.rename", json!({"name": title}));
+            component(&mut kit, "Button", "");
+            if title == "Original" {
+                component(&mut kit, "Card", "");
+            }
+            let id = ok(&mut kit, "library.publish", json!({}))["id"].clone();
+            ok(&mut kit, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "library.add", json!({"path": path}));
+            if title == "Original" {
+                for name in ["Button", "Card"] {
+                    ok(&mut s, "library.place", json!({"library": id, "component": name}));
+                }
+                ok(&mut s, "library.remove", json!({"id": id}));
+                let design = dir.join("design.figcraft");
+                ok(&mut s, "file.saveAs", json!({"path": design}));
+                s = Session::empty();
+                ok(&mut s, "file.open", json!({"path": design}));
+            }
+        }
+        let before = s.doc().unwrap().libraries.clone();
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.libraries = true;
+        let at = |u: &mut Ui, label: &str| labelled(u).into_iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("missing {label}")).1;
+        let button = at(&mut u, "Swap library");
+        click(&mut u, button);
+        let target = at(&mut u, "Swap to Replacement");
+        click(&mut u, target);
+        at(&mut u, "Component Card");
+        u.app.session.undo().unwrap();
+        assert_eq!(u.app.session.doc().unwrap().libraries, before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn search_finds_components_by_a_keyword_only_in_their_description() {
         let dir = std::env::temp_dir().join(format!("figcraft-asset-description-search-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2737,6 +2927,111 @@ mod tests {
 
         ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
         assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
+
+    /// The headings (indented by depth) and tile labels `list` shows with the folders keyed by
+    /// `closed` folded away.
+    fn shown_rows(list: &[super::Folder], closed: &[&str]) -> Vec<String> {
+        let closed: Vec<_> = closed
+            .iter()
+            .map(|p| {
+                let path: Vec<_> = p.split('/').collect();
+                let folder =
+                    list.iter().find(|f| f.path.iter().map(String::as_str).take(path.len()).eq(path.iter().copied())).expect("folder exists");
+                folder.keys[path.len() - 1]
+            })
+            .collect();
+        super::tree_rows(list, |k| !closed.contains(&k))
+            .into_iter()
+            .flat_map(|r| match r {
+                super::Row::Heading { name, depth, .. } => vec![format!("{}{name}", "  ".repeat(depth))],
+                super::Row::Tiles(t) => t.iter().map(|t| t.label.clone()).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folders_nest_and_fold_one_level_at_a_time() {
+        let mut kit = Session::new();
+        ok(&mut kit, "page.rename", json!({"name": "Page 1"}));
+        let frame = |s: &mut Session, parent: &Value, name: &str| {
+            ok(s, "frame.create", json!({"parent": parent, "width": 40, "height": 40, "name": name}))["id"].clone()
+        };
+        let page = json!(kit.page().unwrap());
+        let icons = frame(&mut kit, &page, "Icons");
+        let small = frame(&mut kit, &icons, "Small");
+        let large = frame(&mut kit, &icons, "Large");
+        let place = |s: &mut Session, parent: &Value, name: &str| {
+            let id = frame(s, parent, name);
+            ok(s, "component.create", json!({"ids": [id]}));
+        };
+        place(&mut kit, &icons, "Logo");
+        place(&mut kit, &small, "Arrow");
+        place(&mut kit, &small, "Check");
+        place(&mut kit, &large, "Star");
+        let page = ok(&mut kit, "page.add", json!({"name": "Page 2"}))["id"].clone();
+        let controls = frame(&mut kit, &page, "Controls");
+        place(&mut kit, &controls, "Button");
+
+        let path = std::env::temp_dir().join(format!("figcraft-folders-{}.figcraft", std::process::id()));
+        let id = ok(&mut kit, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        ok(&mut s, "library.add", json!({"path": path}));
+        s.libraries.load(path.to_str().unwrap()).unwrap();
+        let u = Ui::new(s);
+        let listing = build_listing(&u.app, u.app.session.doc().unwrap(), "", Some(&Source::Library(id)), (0, 0, String::new(), None, 0));
+        std::fs::remove_file(path).unwrap();
+        let list = &listing.libraries[0].tiles;
+        assert_eq!(
+            shown_rows(list, &[]),
+            ["Page 1", "  Icons", "Logo", "    Large", "Star", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
+            "each folder heads its subfolders once"
+        );
+        assert_eq!(
+            shown_rows(list, &["Page 1/Icons", "Page 1/Icons/Large"]),
+            ["Page 1", "  Icons", "Page 2", "  Controls", "Button"],
+            "folding Icons hides both its branches, and Controls stays"
+        );
+        assert_eq!(
+            shown_rows(list, &["Page 1/Icons/Large"]),
+            ["Page 1", "  Icons", "Logo", "    Large", "    Small", "Arrow", "Check", "Page 2", "  Controls", "Button"],
+            "Small opens while Large stays folded"
+        );
+    }
+
+    #[test]
+    fn similarly_named_folders_fold_independently() {
+        let mut s = Session::new();
+        for name in ["Icons/Large/A", "icons/Middle/B", "Icons/Small/C", "Icons\0Large/D"] {
+            component(&mut s, name, "");
+        }
+        let u = Ui::new(s);
+        let doc = u.app.session.doc().unwrap();
+        let page = &doc.node(doc.pages[0]).unwrap().name;
+        let l = build_listing(&u.app, doc, "", Some(&Source::Local), (0, 0, String::new(), None, 0));
+        assert_eq!(
+            shown_rows(&l.local, &[&format!("{page}/Icons/Large")])[1..],
+            ["  Icons", "    Large", "    Small", "C", "  icons", "    Middle", "B", "  Icons\0Large", "D"]
+        );
+    }
+
+    #[test]
+    fn deep_folder_heading_fits_the_sidebar() {
+        let ctx = egui::Context::default();
+        let mut row = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::fold_title(ui, 240.0, "Leaf", false, Some(24));
+            row = ui.min_rect();
+        });
+        output.textures_delta.clear();
+        let shapes = flat(&output.shapes);
+        let (_, pos, size) = texts(&shapes).into_iter().find(|(name, _, _)| name == "Leaf").unwrap();
+        assert!(pos.x + size.x <= row.left() + 240.0);
+        assert!(shapes.iter().any(|shape| {
+            let r = shape.visual_bounding_rect();
+            !matches!(shape, egui::Shape::Text(_)) && r.is_positive() && r.width() < 16.0 && r.left() >= row.left() && r.right() < pos.x
+        }));
     }
 
     /// The texture the panel shows for the local component `id`.
