@@ -159,9 +159,8 @@ pub struct CanvasState {
     pen_force: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
-    /// Since when (egui time) a vector edit click that added a point waits to be known as a click
-    /// ([`figcraft_engine::Session::click_pending`]).
-    click_pending_since: Option<f64>,
+    /// Release time of a click waiting for a double-click ([`figcraft_engine::Session::click_pending`]).
+    pub(crate) click_pending_since: Option<f64>,
 }
 
 #[cfg(test)]
@@ -575,7 +574,7 @@ impl FigApp {
             .active_read_only()
             .or_else(|| self.session.ds().is_ok_and(|ds| ds.preview.is_some()).then_some(figcraft_engine::PREVIEW_READ_ONLY));
         if let Some(why) = reason {
-            self.toast(tr(why));
+            self.toast_reason(why);
         }
         reason.is_some()
     }
