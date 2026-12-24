@@ -1261,7 +1261,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
 fn place(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64, snapshot: Option<String>) {
     let (cmd, mut params) = match src {
         Source::Local => ("instance.place", json!({"component": id, "x": x, "y": y})),
-        Source::Library(lib) => ("library.place", json!({"library": lib, "component": id, "x": x, "y": y})),
+        Source::Library(lib) => ("library.place", json!({"library": lib, "component": id, "x": x, "y": y, "drop": true})),
     };
     if let Some(t) = snapshot {
         params["snapshot"] = json!(t);
@@ -2470,6 +2470,29 @@ mod tests {
         press(&mut u, "Insert instance");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(links(&u).iter().filter(|c| **c == large).count(), 1, "one instance of the file's copy of the shown variant");
+    }
+
+    /// A library component placed from the panel lands as a local one does: centred on the point
+    /// and in the frame under it.
+    #[test]
+    fn a_library_component_from_the_panel_drops_into_the_frame_under_the_point() {
+        let mut kit = Session::new();
+        size_set(&mut kit);
+        let variant = kit.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        let lib = ok(&mut kit, "library.publish", json!({}))["id"].as_str().unwrap().to_owned();
+        let publication = kit.doc().unwrap().published.clone().unwrap();
+        let path = "figcraft://library.test/panel-drop";
+        let mut s = Session::new();
+        s.libraries.insert(path, Ok(publication));
+        ok(&mut s, "library.add", json!({"path": path}));
+        let frame = ok(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 800, "height": 800}))["id"].clone();
+        let mut u = Ui::new(s);
+        super::place(&mut u.app, &super::Source::Library(lib), variant, 400.0, 300.0, None);
+        let &[placed] = u.app.session.selection().as_slice() else { panic!("one instance is placed and selected") };
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(placed).unwrap().parent, figcraft_engine::params::id_of(&frame));
+        let c = doc.world_bounds(placed).unwrap().center();
+        assert_eq!((c.x, c.y), (400.0, 300.0));
     }
 
     #[test]

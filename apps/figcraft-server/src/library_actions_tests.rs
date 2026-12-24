@@ -116,7 +116,7 @@ fn swapping_and_placing_into_an_empty_slot_count_as_insertions() {
         let doc = b.doc().unwrap();
         let slot = doc.node(holder).unwrap().children[0];
         let at = doc.world_bounds(slot).unwrap().center();
-        let placed = ex(b, "library.place", json!({"library": lid, "component": "Button", "x": at.x, "y": at.y}));
+        let placed = ex(b, "library.place", json!({"library": lid, "component": "Button", "x": at.x, "y": at.y, "drop": true}));
         assert_eq!(placed["parent"], json!(slot));
     });
 }

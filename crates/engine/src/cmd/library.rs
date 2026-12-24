@@ -20,7 +20,7 @@ use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::library_swap::{missing_libraries, retained_origins};
 use crate::live::{NetReply, NetRequest, PublishOptions};
-use crate::params::{boolean, get, id_of, num, req_string, string};
+use crate::params::{boolean, get, id_of, num, opt_id, req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
 /// Longest library description kept (chars).
@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.place",
             "Place library component",
-            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre), version? (place only from this library version), snapshot? (place only from the exact library content this tag names, `cmd::library::snapshot_tag`): either refused, placing nothing, when the library was published again}",
+            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point of the instance's top-left; default the view's centre), parent? (id of the layer it goes in; default the page), drop? (true places it as a drag onto the canvas does: centred on the point, in the frame under it; not with parent), version? (place only from this library version), snapshot? (place only from the exact library content this tag names, `cmd::library::snapshot_tag`): either refused, placing nothing, when the library was published again}",
             true,
             place
         ),
@@ -1139,6 +1139,11 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
     // A check that is present but null or malformed is refused, never skipped.
     let version = p.get("version").map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`version` must be a whole number of 0 or more"))).transpose()?;
     let snapshot = p.get("snapshot").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`snapshot` must be a string"))).transpose()?;
+    let parent = opt_id(cmd, p, "parent")?;
+    let dropped = boolean(p, "drop") == Some(true);
+    if dropped && parent.is_some() {
+        return Err(bad(cmd, "`drop` goes into the frame under the point: leave `parent` out"));
+    }
     let (link, lib, key) = component_arg(s, cmd, p)?;
     // Checked against the snapshot that is placed from, so nothing published since can slip in.
     if version.is_some_and(|v| v != lib.manifest.version) || snapshot.is_some_and(|t| t != snapshot_tag(&lib.doc)) {
@@ -1149,14 +1154,40 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (cx, cy) = s.ds().map(|d| (d.view.cx, d.view.cy))?;
     let (x, y) = (num(p, "x").unwrap_or(cx), num(p, "y").unwrap_or(cy));
-    place_from(s, &lib, key, x, y)
+    if dropped {
+        return place_from(s, &lib, key, x, y);
+    }
+    let page = s.page()?;
+    let parent = parent.unwrap_or(page);
+    let pn = s.doc()?.get(parent)?;
+    if !pn.kind.is_container() {
+        return Err(bad(cmd, format!("{parent} can't contain layers")));
+    }
+    if pn.markdown.is_some() {
+        return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
+    }
+    let local = import_one(s, &lib, key)?;
+    let doc = s.doc_mut()?;
+    let main = super::component::main_of(doc, local).ok_or_else(|| bad(cmd, "`component` must be a component or component set"))?;
+    // The page point, in the parent's own space.
+    let at = doc.world_transform(parent).inverse() * figcraft_geom::Point::new(x, y);
+    let i = crate::components::create_instance_at(doc, main, parent, at.x, at.y, None)?;
+    crate::library::count_inserted(doc, &[i]);
+    s.set_selection(vec![i]);
+    Ok(json!({"id": i, "parent": parent, "component": local}))
 }
 
-/// Import and place from a resolved publication in the caller's edit. A preview uses its cached
+/// Copy component `key` of `lib` into the file, if it isn't there yet: the file's own copy.
+fn import_one(s: &mut Session, lib: &PublishedLibrary, key: NodeId) -> Result<NodeId> {
+    let map = import(s.doc_mut()?, lib, &[key], false)?;
+    map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))
+}
+
+/// Import and drop from a resolved publication in the caller's edit: centred on page point
+/// (`x`, `y`), in the frame under it, as `instance.place` does. A preview uses its cached
 /// publication and normalizes the scratch document against its state before this edit.
 pub fn place_from(s: &mut Session, lib: &PublishedLibrary, key: NodeId, x: f64, y: f64) -> Result<Value> {
-    let map = import(s.doc_mut()?, lib, &[key], false)?;
-    let local = map.get(&key).copied().ok_or_else(|| EngineError::Other("the component didn't import".into()))?;
+    let local = import_one(s, lib, key)?;
     let mut out = super::component::place(s, &json!({"component": local, "x": x, "y": y}))?;
     out["component"] = json!(local);
     Ok(out)

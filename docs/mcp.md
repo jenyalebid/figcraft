@@ -2136,8 +2136,9 @@ build has no file system, so there the commands that read library files return a
   {assets?}` (versions, pending updates, errors; with `assets: true` each library's components,
   styles, variable collections (with their modes) and variables, and what this file can publish). Libraries are read read-only with size limits, and read
   again when the file changes.
-- **Use**: `library.place {library, component, x?, y?}` (a component, set or variant by id or name;
-  page point, default the view's centre) copies the component, with the components and styles it
+- **Use**: `library.place {library, component, x?, y?, parent?, drop?}` (a component, set or variant by id or name;
+  the page point of the instance's top-left, default the view's centre; on the page unless `parent` names a layer;
+  `drop: true` centres it on the point, in the frame under it, as a drag onto the canvas does) copies the component, with the components and styles it
   uses, into the file as a read-only main component and places an instance; `library.import
   {library, component}` only copies it (then `instance.create`, `instance.swap`…);
   `library.swapAt {library, component, x, y, nested?}` copies it and swaps the instance at that page point to
