@@ -304,7 +304,7 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
             match lib {
                 None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
-                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
+                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy, "drop": true })),
             };
         }
     } else if let Some(style) = key.strip_prefix("style:") {

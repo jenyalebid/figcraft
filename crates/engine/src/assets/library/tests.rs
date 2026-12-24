@@ -1101,3 +1101,57 @@ fn a_snapshot_tag_changes_with_an_images_bytes() {
     swapped.images.insert("a1b2".into(), image(vec![3, 2, 1]));
     assert_ne!(tag(&with), tag(&swapped), "other bytes under the same key, size and length");
 }
+
+/// `library.place` puts the instance's top-left at the page point, as `node.create` does: over a
+/// clipping frame it stays on the page, and it goes into a frame only when `parent` names it.
+/// `drop` places as a drag from the Assets panel does: centred, in the frame under the point.
+#[test]
+fn placing_a_library_component_puts_its_top_left_at_the_point() {
+    let d = dir("place-top-left");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    kit(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let clip = |s: &mut Session, x: f64| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 400, "height": 400})));
+        ex(s, "node.set", json!({"id": f, "props": {"clip": true}}));
+        f
+    };
+    let under = clip(&mut s, 0.0);
+    let page = s.page().unwrap();
+    let r = ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 300, "y": 300}));
+    let card = idv(&r);
+    let b = s.doc().unwrap().world_bounds(card).unwrap();
+    assert_eq!((b.x0, b.y0), (300.0, 300.0), "top-left at the point");
+    assert!(b.x1 > 400.0, "it overhangs the clipping frame");
+    assert_eq!(node(&s, card).parent, Some(page), "not dropped into the frame under the point");
+    assert_eq!(id_of(&r["parent"]), Some(page));
+    assert!(node(&s, under).children.is_empty());
+
+    let into = clip(&mut s, 600.0);
+    let r = ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 650, "y": 20, "parent": into}));
+    let inside = idv(&r);
+    let b = s.doc().unwrap().world_bounds(inside).unwrap();
+    assert_eq!((b.x0, b.y0), (650.0, 20.0), "still a page point inside the parent");
+    assert_eq!(node(&s, inside).parent, Some(into));
+
+    let r = ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 200, "y": 200, "drop": true}));
+    let dropped = idv(&r);
+    let c = s.doc().unwrap().world_bounds(dropped).unwrap().center();
+    assert_eq!((c.x, c.y), (200.0, 200.0), "a drop centres on the point");
+    assert_eq!(node(&s, dropped).parent, Some(under), "a drop goes into the frame under the point");
+
+    let count = s.doc().unwrap().nodes().count();
+    for bad in [json!({"parent": card}), json!({"parent": 999_999}), json!({"parent": into, "drop": true})] {
+        let mut p = json!({"library": lid, "component": "Card", "x": 0, "y": 0});
+        for (k, v) in bad.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        assert!(s.execute("library.place", &p).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap().nodes().count(), count, "a refused place adds nothing");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
